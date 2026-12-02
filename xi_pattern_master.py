@@ -93,6 +93,7 @@ class App:
         nb = ttk.Notebook(right)
         nb.pack(fill="both", expand=True)
         self._build_play(nb)
+        self._build_adjust(nb)
         self._build_zones(nb)
         self._build_settings(nb)
 
@@ -115,7 +116,7 @@ class App:
         ttk.Label(f, text="Patterns ◆ and media (double-click to play)").pack(anchor="w")
         lf = ttk.Frame(f)
         lf.pack(fill="both", expand=True)
-        self.playlist = tk.Listbox(lf, height=9, activestyle="none", exportselection=False)
+        self.playlist = tk.Listbox(lf, height=20, activestyle="none", exportselection=False)
         sb = ttk.Scrollbar(lf, command=self.playlist.yview)
         self.playlist.configure(yscrollcommand=sb.set)
         self.playlist.pack(side="left", fill="both", expand=True)
@@ -126,19 +127,30 @@ class App:
         ttk.Button(bar3, text="Rescan", command=self.rescan).pack(side="left", expand=True, fill="x")
         ttk.Button(bar3, text="Open media folder", command=self.open_media_folder).pack(side="left", expand=True, fill="x")
 
-        self.v_bri = tk.DoubleVar(value=self.cfg["brightness"])
-        self.v_pan = tk.DoubleVar(value=self.cfg["pan_speed"])
-        self._slider(f, "Master brightness", self.v_bri, 0, 1, "brightness")
-        self._slider(f, "Pan speed (screens / sec)", self.v_pan, 0, 1, "pan_speed")
-        self.v_pspeed = tk.DoubleVar(value=self.cfg["pattern_speed"])
-        self.v_pscale = tk.DoubleVar(value=self.cfg["pattern_scale"])
-        self._slider(f, "Pattern speed", self.v_pspeed, 0, 3, "pattern_speed")
-        self._slider(f, "Pattern scale", self.v_pscale, 0.25, 3, "pattern_scale")
+
+    def _build_adjust(self, nb):
+        f = ttk.Frame(nb, padding=8)
+        nb.add(f, text="Adjust")
+        self.vars = {}
+        ttk.Label(f, text="LOOK", foreground="#777").pack(anchor="w")
+        self._slider(f, "Master brightness", "brightness", 0, 1)
+        self._slider(f, "Contrast", "contrast", 0, 3)
         self.v_gray = tk.BooleanVar(value=self.cfg["grayscale"])
-        ttk.Checkbutton(f, text="Grayscale (black & white output)", variable=self.v_gray,
-                        command=lambda: self.set_global("grayscale", self.v_gray.get())).pack(anchor="w", pady=(8, 0))
+        ttk.Checkbutton(f, text="Grayscale (black & white source)", variable=self.v_gray,
+                        command=lambda: self.set_global("grayscale", self.v_gray.get())).pack(anchor="w", pady=(6, 0))
+
+        ttk.Label(f, text="COLOUR (RGB zones only: white L bulbs stay white)", foreground="#777").pack(anchor="w", pady=(14, 0))
+        hue_row = self._slider(f, "Hue", "hue", 0, 360, fmt="{:.0f}°")
+        self.swatch = tk.Label(hue_row, width=3, bg="#ffffff", relief="groove")
+        self.swatch.pack(side="right", padx=(4, 0))
+        self._slider(f, "Colour amount (0 = white / original)", "tint", 0, 1)
+
+        ttk.Label(f, text="PATTERNS & MOTION", foreground="#777").pack(anchor="w", pady=(14, 0))
+        self._slider(f, "Pattern speed", "pattern_speed", 0, 3)
+        self._slider(f, "Pattern scale", "pattern_scale", 0.25, 3)
+        self._slider(f, "Pan speed (screens / sec)", "pan_speed", 0, 1)
         row = ttk.Frame(f)
-        row.pack(fill="x", pady=4)
+        row.pack(fill="x", pady=(8, 0))
         ttk.Label(row, text="Pan direction").pack(side="left")
         self.v_dir = tk.StringVar(value=self.cfg["pan_dir"])
         cb = ttk.Combobox(row, textvariable=self.v_dir, values=core.PAN_DIRS, width=8, state="readonly")
@@ -149,19 +161,41 @@ class App:
         cb2 = ttk.Combobox(row, textvariable=self.v_fit, values=core.FIT_MODES, width=8, state="readonly")
         cb2.pack(side="left", padx=4)
         cb2.bind("<<ComboboxSelected>>", lambda e: self.set_global("fit", self.v_fit.get()))
+        ttk.Button(f, text="Reset look", command=self.reset_look).pack(anchor="w", pady=(14, 0))
+        self.update_swatch()
 
-    def _slider(self, parent, label, var, lo, hi, key):
+    def _slider(self, parent, label, key, lo, hi, fmt="{:.2f}"):
         ttk.Label(parent, text=label).pack(anchor="w", pady=(6, 0))
         row = ttk.Frame(parent)
         row.pack(fill="x")
-        val = ttk.Label(row, width=5, text=f"{var.get():.2f}")
+        var = tk.DoubleVar(value=self.cfg[key])
+        self.vars[key] = var
+        val = ttk.Label(row, width=6, text=fmt.format(var.get()))
         val.pack(side="right")
 
-        def changed(_=None):
-            v = round(var.get(), 2)
-            val.configure(text=f"{v:.2f}")
-            self.set_global(key, v)
-        ttk.Scale(row, from_=lo, to=hi, variable=var, command=changed).pack(side="left", fill="x", expand=True)
+        def changed(*_):
+            try:
+                v = round(var.get(), 2)
+            except tk.TclError:
+                return
+            val.configure(text=fmt.format(v))
+            if self.cfg.get(key) != v:
+                self.set_global(key, v)
+            if key in ("hue", "tint"):
+                self.update_swatch()
+        var.trace_add("write", changed)
+        ttk.Scale(row, from_=lo, to=hi, variable=var).pack(side="left", fill="x", expand=True)
+        return row
+
+    def update_swatch(self):
+        if not hasattr(self, "swatch"):
+            return
+        b, g, r = core.tint_color(self.cfg["hue"], self.cfg["tint"])
+        self.swatch.configure(bg=f"#{r:02x}{g:02x}{b:02x}")
+
+    def reset_look(self):
+        for k in ("brightness", "contrast", "hue", "tint", "pattern_speed", "pattern_scale", "pan_speed"):
+            self.vars[k].set(core.DEFAULT_CONFIG[k])
 
     def _build_zones(self, nb):
         f = ttk.Frame(nb, padding=8)
@@ -331,13 +365,11 @@ class App:
         self.cfg.update(new)
         for k in self.sv:
             self.sv[k].set(str(self.cfg[k]))
-        self.v_bri.set(self.cfg["brightness"])
-        self.v_pan.set(self.cfg["pan_speed"])
+        for k, v in self.vars.items():
+            v.set(self.cfg[k])
         self.v_dir.set(self.cfg["pan_dir"])
         self.v_fit.set(self.cfg["fit"])
         self.v_gray.set(self.cfg["grayscale"])
-        self.v_pspeed.set(self.cfg["pattern_speed"])
-        self.v_pscale.set(self.cfg["pattern_scale"])
         self.sel = 0 if self.cfg["zones"] else -1
         self.engine.rescan()
         self.refresh_playlist()
@@ -528,7 +560,7 @@ class App:
             cv2.putText(view, f"TEST PATTERN  ({eng.test_label})", (20, ph // 2), cv2.FONT_HERSHEY_SIMPLEX,
                         0.8, (200, 200, 200), 1, cv2.LINE_AA)
         else:
-            view = cv2.resize(eng.canvas, (pw, ph), interpolation=cv2.INTER_AREA)
+            view = cv2.resize(eng.preview_canvas(), (pw, ph), interpolation=cv2.INTER_AREA)
         for i, z in enumerate(cfg["zones"]):
             if not z["enabled"] and i != self.sel:
                 continue
@@ -576,7 +608,7 @@ class App:
         self.status.configure(text=(
             f"▶ {eng.current_name()}   {' '.join(flags)}\n"
             f"{live} zone(s) live · {eng.packets_last_frame} universes/frame · {cfg['fps']:.0f} fps · "
-            f"bri {cfg['brightness']:.2f}{' · grayscale' if cfg['grayscale'] else ''}{net_err}"))
+            f"bri {cfg['brightness']:.2f} · contrast {cfg['contrast']:.2f}{' · grayscale' if cfg['grayscale'] else ''}{net_err}"))
 
     def quit(self):
         try:

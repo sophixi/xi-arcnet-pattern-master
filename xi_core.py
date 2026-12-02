@@ -60,6 +60,9 @@ DEFAULT_CONFIG = {
     "bind_ip": "",               # local NIC to send from ("" = OS default)
     "fps": 40,
     "brightness": 0.8,
+    "contrast": 1.0,             # 1 = unchanged; >1 punchier, <1 flatter
+    "hue": 30.0,                 # colourise hue (degrees) for RGB zones
+    "tint": 0.0,                 # colour amount 0..1 for RGB zones (0 = white / original colour)
     "gamma": 2.2,
     "pan_speed": 0.15,           # canvas widths (or heights) per second
     "pan_dir": "left",
@@ -140,6 +143,9 @@ def normalize_config(c):
     if out["fit"] not in FIT_MODES:
         out["fit"] = "crop"
     out["grayscale"] = bool(out["grayscale"])
+    out["contrast"] = clamp(float(out["contrast"]), 0.0, 3.0)
+    out["hue"] = float(out["hue"]) % 360
+    out["tint"] = clamp(float(out["tint"]), 0.0, 1.0)
     out["pattern_speed"] = clamp(float(out["pattern_speed"]), 0.0, 4.0)
     out["pattern_scale"] = clamp(float(out["pattern_scale"]), 0.25, 4.0)
     out["canvas_w"] = clamp(int(out["canvas_w"]), 16, 4096)
@@ -392,6 +398,32 @@ def sample_zone(canvas, z):
     return cv2.resize(crop, (z["cols"], z["rows"]), interpolation=cv2.INTER_AREA)
 
 
+def apply_contrast(img, k):
+    if abs(k - 1.0) < 1e-3:
+        return img
+    lut = np.clip((np.arange(256, dtype=np.float32) - 127.5) * k + 127.5, 0, 255).astype(np.uint8)
+    return lut[img]
+
+
+def tint_color(hue, amount):
+    """BGR of a full-brightness pixel at this hue / colour amount."""
+    hsv = np.uint8([[[int(hue / 2) % 180, int(round(amount * 255)), 255]]])
+    return tuple(int(v) for v in cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)[0, 0])
+
+
+def colorize(img_bgr, hue, amount):
+    """Blend toward a hue-tinted version that keeps each pixel's brightness."""
+    if amount <= 0:
+        return img_bgr
+    v = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    hsv = np.dstack([np.full_like(v, int(hue / 2) % 180), np.full_like(v, int(round(amount * 255))), v])
+    return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+
+
+def is_color_layout(layout):
+    return any(ch in layout for ch in "RGBWA")
+
+
 def build_lut(brightness, gamma):
     x = np.arange(256) / 255.0
     return np.clip((x ** gamma) * brightness * 255.0 + 0.5, 0, 255).astype(np.uint8)
@@ -564,7 +596,7 @@ class Engine:
                     frame = self.source.render(dt, cfg)
                     if cfg["grayscale"]:
                         frame = cv2.cvtColor(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
-                    self.canvas = frame
+                    self.canvas = apply_contrast(frame, cfg["contrast"])
                 except Exception as e:  # keep the show running
                     self.error = str(e)
         if self.canvas.shape[:2] != (H, W):
@@ -581,6 +613,8 @@ class Engine:
                 grid, self.test_label = test_grid(z["rows"], z["cols"], self.test_t)
             else:
                 grid = sample_zone(self.canvas, z)
+            if cfg["tint"] > 0 and is_color_layout(z["layout"]) and not self.test_mode:
+                grid = colorize(grid, cfg["hue"], cfg["tint"])
             if z["brightness"] < 1.0:
                 grid = (grid.astype(np.float32) * z["brightness"]).astype(np.uint8)
             if self.blackout:
@@ -601,6 +635,12 @@ class Engine:
             self.net.send(ip, addr, bytes(buf[:used]))
         self.net.end_frame()
         self.packets_last_frame = len(buffers)
+
+    def preview_canvas(self):
+        """Canvas as shown in the source preview (tinted when colour is in use)."""
+        if self.cfg["tint"] > 0:
+            return colorize(self.canvas, self.cfg["hue"], self.cfg["tint"])
+        return self.canvas
 
     def all_dark(self):
         bo, self.blackout = self.blackout, True
