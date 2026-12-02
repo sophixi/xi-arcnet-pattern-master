@@ -1,0 +1,62 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Build exe
+        run: python -m PyInstaller --noconfirm --onefile --windowed --name XIPatternMaster xi_pattern_master.py
+
+      - name: Self-test the exe
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\XIPatternMaster.exe" -ArgumentList "--selftest" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "self-test failed with exit code $($p.ExitCode)" }
+          Write-Host "self-test passed"
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $out = "XI-Pattern-Master"
+          New-Item -ItemType Directory -Force "$out\media" | Out-Null
+          Copy-Item "dist\XIPatternMaster.exe" "$out\XI Pattern Master.exe"
+          Copy-Item README.md "$out\README.md"
+          Compress-Archive -Path "$out\*" -DestinationPath "XI-Pattern-Master-Windows.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XI-Pattern-Master-Windows
+          path: XI-Pattern-Master-Windows.zip
+
+      - name: Remove previous "latest" release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release delete latest --yes --cleanup-tag
+
+      - name: Publish "latest" release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $notes = "Built from commit ${{ github.sha }}. Unzip, put videos/images in the media folder, run 'XI Pattern Master.exe'. No Python needed."
+          gh release create latest XI-Pattern-Master-Windows.zip --title "XI Pattern Master (latest build)" --notes $notes --target ${{ github.sha }}

@@ -20,7 +20,7 @@ import numpy as np
 import xi_core as core
 
 APP = "XI Pattern Master"
-HERE = os.path.dirname(os.path.abspath(sys.argv[0] if getattr(sys, "frozen", False) else __file__))
+HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 CONFIG_PATH = os.path.join(HERE, "xi_config.json")
 PREVIEW_W = 840
 LAYOUT_PRESETS = ["L", "RGB", "GRB", "BRG", "RGBW", "GRBW", "DRGB", "DRGBW", "DRGB0", "RGBA", "RGBWA"]
@@ -576,7 +576,33 @@ class App:
             self.root.destroy()
 
 
+def selftest():
+    """Non-GUI check used by the build: imports, video decode, engine tick, Art-Net packet."""
+    import tempfile
+    d = tempfile.mkdtemp()
+    clip = os.path.join(d, "t.mp4")
+    vw = cv2.VideoWriter(clip, cv2.VideoWriter_fourcc(*"mp4v"), 30, (64, 32))
+    for i in range(10):
+        f = np.zeros((32, 64, 3), np.uint8)
+        f[:, i * 6:i * 6 + 6] = 255
+        vw.write(f)
+    vw.release()
+    cfg = core.normalize_config({"media_folder": d})
+    cfg["zones"][0]["ip"] = "127.0.0.1"
+    eng = core.Engine(cfg, d)
+    assert eng.source is not None, f"video decode failed: {eng.error}"
+    for _ in range(5):
+        eng.tick(0.05)
+    assert eng.packets_last_frame == 12, eng.packets_last_frame
+    assert int(eng.zone_grids[0].max()) > 0, "no pixel data"
+    tk.Tcl()  # Tcl/Tk runtime bundled
+    print("selftest ok")
+
+
 def main():
+    if "--selftest" in sys.argv:
+        selftest()
+        return
     root = tk.Tk()
     App(root)
     root.mainloop()

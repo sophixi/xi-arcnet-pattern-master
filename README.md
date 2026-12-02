@@ -14,14 +14,19 @@ Plays looping video or panning images onto the XI pixel array, plus any other Ar
 
 Every value is editable in the app (**Zones** tab) and saved to `xi_config.json`.
 
-## Setup (Windows)
+## Setup (Windows, no Python needed)
 
-1. Install Python 3.10+ from python.org and tick **Add python.exe to PATH**.
-2. Double-click `setup_windows.bat` once while online.
-3. Set the show PC's network adapter to a static IP in the node's range, such as **2.0.0.10**, mask **255.0.0.0**.
-4. Double-click `run.bat`.
+1. Download **XI-Pattern-Master-Windows.zip** from the [latest release](https://github.com/sophixi/xi-arcnet-pattern-master/releases/tag/latest) and unzip it anywhere on the show PC.
+2. Set the show PC's network adapter to a static IP in the node's range, such as **2.0.0.10**, mask **255.0.0.0**.
+3. Put videos and images in the `media` folder next to the exe, then run **XI Pattern Master.exe**.
 
-If you don't want Python on the show PC, run `build_exe.bat` on any online PC and copy `dist\XI Pattern Master\` across.
+Windows SmartScreen may warn the first time because the exe isn't code-signed. Click **More info → Run anyway**. Settings are saved to `xi_config.json` next to the exe, so the whole folder can be copied between PCs on a USB stick.
+
+Every push to `main` rebuilds the exe automatically through GitHub Actions (`.github/workflows/build-exe.yml`). The build self-tests the exe before publishing it.
+
+### Running from source instead
+
+Install Python 3.10+ (tick **Add python.exe to PATH**), run `setup_windows.bat` once while online, then use `run.bat`.
 
 ## Using it
 
