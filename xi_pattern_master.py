@@ -1,0 +1,586 @@
+#!/usr/bin/env python3
+"""
+XI Pattern Master — play looping video / panning images onto the XI pixel array
+and any other Art-Net DMX fixtures, organised as zones. Runs fully offline.
+
+    python xi_pattern_master.py            (or double-click run.bat on Windows)
+
+Settings live in xi_config.json next to this file and are saved automatically.
+Keys (when not typing in a field): space pause, n/p next/prev, t test, b blackout.
+"""
+import os
+import sys
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+import cv2
+import numpy as np
+
+import xi_core as core
+
+APP = "XI Pattern Master"
+HERE = os.path.dirname(os.path.abspath(sys.argv[0] if getattr(sys, "frozen", False) else __file__))
+CONFIG_PATH = os.path.join(HERE, "xi_config.json")
+PREVIEW_W = 840
+LAYOUT_PRESETS = ["L", "RGB", "GRB", "BRG", "RGBW", "GRBW", "DRGB", "DRGBW", "DRGB0", "RGBA", "RGBWA"]
+ZONE_COLORS = [(0, 200, 255), (255, 160, 0), (120, 255, 120), (255, 90, 200), (90, 160, 255), (230, 230, 90)]
+
+
+def to_photo(bgr):
+    h, w = bgr.shape[:2]
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    return tk.PhotoImage(data=b"P6 %d %d 255\n" % (w, h) + rgb.tobytes(), format="PPM")
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.cfg = core.load_config(CONFIG_PATH)
+        if not os.path.exists(CONFIG_PATH):
+            core.save_config(self.cfg, CONFIG_PATH)
+        os.makedirs(self.media_dir(), exist_ok=True)
+        self.engine = core.Engine(self.cfg, HERE)
+        self.sel = 0 if self.cfg["zones"] else -1
+        self._loading_form = False
+        self._save_pending = None
+        self._drag = None
+        self._preview_size = (PREVIEW_W, 1)
+        self._frame_n = 0
+        self._last = time.perf_counter()
+
+        root.title(APP)
+        root.configure(bg="#111")
+        root.minsize(1180, 640)
+        try:
+            ttk.Style().theme_use("clam")
+        except tk.TclError:
+            pass
+        self._build()
+        self.refresh_playlist()
+        self.refresh_zone_list()
+        self.load_zone_form()
+        root.bind_all("<KeyPress>", self.on_key)
+        root.protocol("WM_DELETE_WINDOW", self.quit)
+        self.loop()
+
+    def media_dir(self):
+        f = self.cfg["media_folder"]
+        return f if os.path.isabs(f) else os.path.join(HERE, f)
+
+    # ------------------------------------------------------------ layout ----
+    def _build(self):
+        left = tk.Frame(self.root, bg="#111")
+        left.pack(side="left", fill="both", expand=True, padx=8, pady=8)
+        right = ttk.Frame(self.root, width=360)
+        right.pack(side="right", fill="y", padx=(0, 8), pady=8)
+
+        tk.Label(left, text="SOURCE  (drag to set the selected zone's region)", fg="#888", bg="#111",
+                 anchor="w").pack(fill="x")
+        self.src_label = tk.Label(left, bg="#000", cursor="crosshair")
+        self.src_label.pack(anchor="w")
+        self.src_label.bind("<ButtonPress-1>", self.drag_start)
+        self.src_label.bind("<B1-Motion>", self.drag_move)
+        self.src_label.bind("<ButtonRelease-1>", self.drag_end)
+        self.zone_title = tk.Label(left, text="", fg="#888", bg="#111", anchor="w")
+        self.zone_title.pack(fill="x", pady=(10, 0))
+        self.zone_label = tk.Label(left, bg="#000")
+        self.zone_label.pack(anchor="w")
+        self.status = tk.Label(left, text="", fg="#ccc", bg="#111", anchor="w", justify="left",
+                               font=("Consolas", 10))
+        self.status.pack(fill="x", side="bottom", pady=(6, 0))
+
+        nb = ttk.Notebook(right)
+        nb.pack(fill="both", expand=True)
+        self._build_play(nb)
+        self._build_zones(nb)
+        self._build_settings(nb)
+
+    def _build_play(self, nb):
+        f = ttk.Frame(nb, padding=8)
+        nb.add(f, text="Play")
+        bar = ttk.Frame(f)
+        bar.pack(fill="x")
+        ttk.Button(bar, text="◀ Prev", command=lambda: self.engine.step(-1)).pack(side="left", expand=True, fill="x")
+        self.pause_btn = ttk.Button(bar, text="Pause", command=self.toggle_pause)
+        self.pause_btn.pack(side="left", expand=True, fill="x")
+        ttk.Button(bar, text="Next ▶", command=lambda: self.engine.step(1)).pack(side="left", expand=True, fill="x")
+        bar2 = ttk.Frame(f)
+        bar2.pack(fill="x", pady=(4, 8))
+        self.test_btn = ttk.Button(bar2, text="Test pattern", command=self.toggle_test)
+        self.test_btn.pack(side="left", expand=True, fill="x")
+        self.bo_btn = ttk.Button(bar2, text="Blackout", command=self.toggle_blackout)
+        self.bo_btn.pack(side="left", expand=True, fill="x")
+
+        ttk.Label(f, text="Media (double-click to play)").pack(anchor="w")
+        lf = ttk.Frame(f)
+        lf.pack(fill="both", expand=True)
+        self.playlist = tk.Listbox(lf, height=12, activestyle="none", exportselection=False)
+        sb = ttk.Scrollbar(lf, command=self.playlist.yview)
+        self.playlist.configure(yscrollcommand=sb.set)
+        self.playlist.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.playlist.bind("<Double-Button-1>", lambda e: self.play_selected())
+        bar3 = ttk.Frame(f)
+        bar3.pack(fill="x", pady=4)
+        ttk.Button(bar3, text="Rescan", command=self.rescan).pack(side="left", expand=True, fill="x")
+        ttk.Button(bar3, text="Open media folder", command=self.open_media_folder).pack(side="left", expand=True, fill="x")
+
+        self.v_bri = tk.DoubleVar(value=self.cfg["brightness"])
+        self.v_pan = tk.DoubleVar(value=self.cfg["pan_speed"])
+        self._slider(f, "Master brightness", self.v_bri, 0, 1, "brightness")
+        self._slider(f, "Pan speed (screens / sec)", self.v_pan, 0, 1, "pan_speed")
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=4)
+        ttk.Label(row, text="Pan direction").pack(side="left")
+        self.v_dir = tk.StringVar(value=self.cfg["pan_dir"])
+        cb = ttk.Combobox(row, textvariable=self.v_dir, values=core.PAN_DIRS, width=8, state="readonly")
+        cb.pack(side="left", padx=4)
+        cb.bind("<<ComboboxSelected>>", lambda e: self.set_global("pan_dir", self.v_dir.get()))
+        ttk.Label(row, text="Video fit").pack(side="left", padx=(8, 0))
+        self.v_fit = tk.StringVar(value=self.cfg["fit"])
+        cb2 = ttk.Combobox(row, textvariable=self.v_fit, values=core.FIT_MODES, width=8, state="readonly")
+        cb2.pack(side="left", padx=4)
+        cb2.bind("<<ComboboxSelected>>", lambda e: self.set_global("fit", self.v_fit.get()))
+
+    def _slider(self, parent, label, var, lo, hi, key):
+        ttk.Label(parent, text=label).pack(anchor="w", pady=(6, 0))
+        row = ttk.Frame(parent)
+        row.pack(fill="x")
+        val = ttk.Label(row, width=5, text=f"{var.get():.2f}")
+        val.pack(side="right")
+
+        def changed(_=None):
+            v = round(var.get(), 2)
+            val.configure(text=f"{v:.2f}")
+            self.set_global(key, v)
+        ttk.Scale(row, from_=lo, to=hi, variable=var, command=changed).pack(side="left", fill="x", expand=True)
+
+    def _build_zones(self, nb):
+        f = ttk.Frame(nb, padding=8)
+        nb.add(f, text="Zones")
+        self.zone_list = tk.Listbox(f, height=6, activestyle="none", exportselection=False)
+        self.zone_list.pack(fill="x")
+        self.zone_list.bind("<<ListboxSelect>>", self.on_zone_select)
+        bar = ttk.Frame(f)
+        bar.pack(fill="x", pady=4)
+        for txt, cmd in (("Add", self.zone_add), ("Duplicate", self.zone_dup), ("Delete", self.zone_del),
+                         ("▲", lambda: self.zone_move(-1)), ("▼", lambda: self.zone_move(1))):
+            ttk.Button(bar, text=txt, command=cmd, width=8 if len(txt) > 1 else 3).pack(side="left", expand=True, fill="x")
+
+        form = ttk.Frame(f)
+        form.pack(fill="x", pady=(6, 0))
+        self.zv = {}
+        fields = [
+            ("name", "Name", "str"), ("enabled", "Enabled", "bool"), ("ip", "Node IP", "str"),
+            ("net", "Net (0-127)", "int"), ("subnet", "Sub-Net (0-15)", "int"),
+            ("universe", "Universe (0-15)", "int"), ("start_channel", "Start channel (1-512)", "int"),
+            ("cols", "Pixels across", "int"), ("rows", "Pixels down", "int"),
+            ("layout", "Channels per pixel", "layout"), ("row_per_universe", "One row per universe", "bool"),
+            ("serpentine", "Serpentine (snake) rows", "bool"), ("flip_x", "Flip horizontal", "bool"),
+            ("flip_y", "Flip vertical", "bool"), ("brightness", "Zone brightness (0-1)", "float"),
+        ]
+        for i, (key, label, kind) in enumerate(fields):
+            ttk.Label(form, text=label).grid(row=i, column=0, sticky="w", pady=1)
+            if kind == "bool":
+                v = tk.BooleanVar()
+                w = ttk.Checkbutton(form, variable=v)
+            elif kind == "layout":
+                v = tk.StringVar()
+                w = ttk.Combobox(form, textvariable=v, values=LAYOUT_PRESETS, width=16)
+            else:
+                v = tk.StringVar()
+                w = ttk.Entry(form, textvariable=v, width=18)
+            w.grid(row=i, column=1, sticky="we", pady=1)
+            v.trace_add("write", lambda *_: self.on_zone_field())
+            self.zv[key] = (v, kind)
+        r = len(fields)
+        ttk.Label(form, text="Region x y w h (0-1)").grid(row=r, column=0, sticky="w", pady=1)
+        rg = ttk.Frame(form)
+        rg.grid(row=r, column=1, sticky="we")
+        self.region_vars = []
+        for _ in range(4):
+            v = tk.StringVar()
+            ttk.Entry(rg, textvariable=v, width=5).pack(side="left")
+            v.trace_add("write", lambda *_: self.on_zone_field())
+            self.region_vars.append(v)
+        ttk.Button(form, text="Full canvas", command=lambda: self.set_region((0, 0, 1, 1))).grid(
+            row=r + 1, column=1, sticky="w")
+        form.columnconfigure(1, weight=1)
+        self.zone_info = ttk.Label(f, text="", wraplength=330, justify="left", foreground="#555")
+        self.zone_info.pack(fill="x", pady=(8, 0))
+        ttk.Label(f, text="Layout letters: L lum, R G B W colour, A amber,\nD fixed 255 (dimmer), 0 fixed 0 (strobe etc.)",
+                  foreground="#777").pack(anchor="w", pady=(6, 0))
+
+    def _build_settings(self, nb):
+        f = ttk.Frame(nb, padding=8)
+        nb.add(f, text="Settings")
+        self.sv = {}
+        rows = [("bind_ip", "Send from local IP (blank = auto)"), ("fps", "Output FPS (1-60)"),
+                ("gamma", "Gamma (1 = linear)"), ("canvas_w", "Canvas width"), ("canvas_h", "Canvas height"),
+                ("media_folder", "Media folder")]
+        for i, (k, label) in enumerate(rows):
+            ttk.Label(f, text=label).grid(row=i, column=0, sticky="w", pady=2)
+            v = tk.StringVar(value=str(self.cfg[k]))
+            ttk.Entry(f, textvariable=v, width=20).grid(row=i, column=1, sticky="we", pady=2)
+            self.sv[k] = v
+        n = len(rows)
+        ttk.Button(f, text="Browse media folder…", command=self.browse_media).grid(row=n, column=1, sticky="w")
+        ttk.Button(f, text="Apply", command=self.apply_settings).grid(row=n + 1, column=1, sticky="w", pady=8)
+        ttk.Label(f, text=("Canvas aspect should match the main array\n(35 x 12 → e.g. 350 x 120).\n\n"
+                           "Your PC's network adapter needs an IP in the\nnode's range: e.g. 2.0.0.10, mask 255.0.0.0.\n\n"
+                           "Settings save automatically to xi_config.json."),
+                  foreground="#666", justify="left").grid(row=n + 2, column=0, columnspan=2, sticky="w", pady=8)
+        bar = ttk.Frame(f)
+        bar.grid(row=n + 3, column=0, columnspan=2, sticky="we")
+        ttk.Button(bar, text="Export config…", command=self.export_cfg).pack(side="left")
+        ttk.Button(bar, text="Import config…", command=self.import_cfg).pack(side="left", padx=4)
+        f.columnconfigure(1, weight=1)
+
+    # ------------------------------------------------------------ actions ---
+    def set_global(self, key, value):
+        self.cfg[key] = value
+        self.schedule_save()
+
+    def schedule_save(self):
+        if self._save_pending:
+            self.root.after_cancel(self._save_pending)
+        self._save_pending = self.root.after(600, self.save_now)
+
+    def save_now(self):
+        self._save_pending = None
+        try:
+            core.save_config(self.cfg, CONFIG_PATH)
+        except OSError as e:
+            self.status.configure(text=f"Could not save settings: {e}")
+
+    def toggle_pause(self):
+        self.engine.paused = not self.engine.paused
+
+    def toggle_test(self):
+        self.engine.test_mode = not self.engine.test_mode or not self.engine.playlist
+        self.engine.test_t = 0.0
+
+    def toggle_blackout(self):
+        self.engine.blackout = not self.engine.blackout
+
+    def refresh_playlist(self):
+        self.playlist.delete(0, "end")
+        for p in self.engine.playlist:
+            self.playlist.insert("end", os.path.basename(p))
+
+    def rescan(self):
+        self.engine.rescan()
+        self.refresh_playlist()
+
+    def play_selected(self):
+        s = self.playlist.curselection()
+        if s:
+            self.engine.load(s[0])
+
+    def open_media_folder(self):
+        d = self.media_dir()
+        os.makedirs(d, exist_ok=True)
+        if sys.platform.startswith("win"):
+            os.startfile(d)  # noqa
+        elif sys.platform == "darwin":
+            os.system(f'open "{d}"')
+        else:
+            os.system(f'xdg-open "{d}" >/dev/null 2>&1 &')
+
+    def browse_media(self):
+        d = filedialog.askdirectory(initialdir=self.media_dir())
+        if d:
+            self.sv["media_folder"].set(d)
+            self.apply_settings()
+
+    def apply_settings(self):
+        raw = dict(self.cfg)
+        for k, v in self.sv.items():
+            raw[k] = v.get().strip()
+        try:
+            new = core.normalize_config(raw)
+        except (ValueError, TypeError) as e:
+            messagebox.showerror(APP, f"Invalid setting: {e}")
+            return
+        for k in self.sv:
+            self.cfg[k] = new[k]
+            self.sv[k].set(str(new[k]))
+        self.engine.rescan()
+        self.refresh_playlist()
+        self.schedule_save()
+
+    def export_cfg(self):
+        p = filedialog.asksaveasfilename(defaultextension=".json", initialfile="xi_config.json")
+        if p:
+            core.save_config(self.cfg, p)
+
+    def import_cfg(self):
+        p = filedialog.askopenfilename(filetypes=[("JSON", "*.json")])
+        if not p:
+            return
+        new = core.load_config(p)
+        self.cfg.clear()
+        self.cfg.update(new)
+        for k in self.sv:
+            self.sv[k].set(str(self.cfg[k]))
+        self.v_bri.set(self.cfg["brightness"])
+        self.v_pan.set(self.cfg["pan_speed"])
+        self.v_dir.set(self.cfg["pan_dir"])
+        self.v_fit.set(self.cfg["fit"])
+        self.sel = 0 if self.cfg["zones"] else -1
+        self.engine.rescan()
+        self.refresh_playlist()
+        self.refresh_zone_list()
+        self.load_zone_form()
+        self.schedule_save()
+
+    # zones
+    def zone_label_text(self, i, z):
+        u = core.zone_universes(z)
+        rng = core.fmt_port(u[0]) + (f"–{core.fmt_port(u[-1])}" if len(u) > 1 else "")
+        warn = "  ⚠" if core.zone_problems(z) else ""
+        return f"{'●' if z['enabled'] else '○'} {i + 1}. {z['name']}  [{z['ip']} {rng}]{warn}"
+
+    def refresh_zone_list(self):
+        self.zone_list.delete(0, "end")
+        for i, z in enumerate(self.cfg["zones"]):
+            self.zone_list.insert("end", self.zone_label_text(i, z))
+        if 0 <= self.sel < len(self.cfg["zones"]):
+            self.zone_list.selection_set(self.sel)
+
+    def on_zone_select(self, _=None):
+        s = self.zone_list.curselection()
+        if s:
+            self.sel = s[0]
+            self.load_zone_form()
+
+    def load_zone_form(self):
+        self._loading_form = True
+        try:
+            if not (0 <= self.sel < len(self.cfg["zones"])):
+                for v, kind in self.zv.values():
+                    v.set(False if kind == "bool" else "")
+                for v in self.region_vars:
+                    v.set("")
+                self.zone_info.configure(text="")
+                return
+            z = self.cfg["zones"][self.sel]
+            for k, (v, kind) in self.zv.items():
+                v.set(z[k] if kind == "bool" else str(z[k]))
+            for v, val in zip(self.region_vars, z["region"]):
+                v.set(f"{val:.3f}")
+            self.update_zone_info()
+        finally:
+            self._loading_form = False
+
+    def on_zone_field(self):
+        if self._loading_form or not (0 <= self.sel < len(self.cfg["zones"])):
+            return
+        z = dict(self.cfg["zones"][self.sel])
+        try:
+            for k, (v, kind) in self.zv.items():
+                val = v.get()
+                if kind == "int":
+                    z[k] = int(val)
+                elif kind == "float":
+                    z[k] = float(val)
+                elif kind == "bool":
+                    z[k] = bool(val)
+                else:
+                    z[k] = val
+            z["region"] = [float(v.get()) for v in self.region_vars]
+        except (ValueError, tk.TclError):
+            self.zone_info.configure(text="(finish typing a number…)")
+            return  # half-typed number: keep the last good values live
+        self.cfg["zones"][self.sel] = core.normalize_zone(z)
+        self.zone_list.delete(self.sel)
+        self.zone_list.insert(self.sel, self.zone_label_text(self.sel, self.cfg["zones"][self.sel]))
+        self.zone_list.selection_set(self.sel)
+        self.update_zone_info()
+        self.schedule_save()
+
+    def update_zone_info(self):
+        z = self.cfg["zones"][self.sel]
+        u = core.zone_universes(z)
+        n = len(z["layout"])
+        lines = [f"{z['rows'] * z['cols']} pixels × {n} ch = {z['rows'] * z['cols'] * n} channels",
+                 f"Universes (Net:Sub:Uni): {core.fmt_port(u[0])} → {core.fmt_port(u[-1])}  ({len(u)})"]
+        if z["row_per_universe"]:
+            lines.append(f"Each row uses ch {z['start_channel']}–{z['start_channel'] - 1 + z['cols'] * n}")
+        probs = core.zone_problems(z)
+        if probs:
+            lines.append("⚠ " + "; ".join(probs) + " — zone not sent")
+        self.zone_info.configure(text="\n".join(lines))
+
+    def _select_new(self, i):
+        self.sel = i
+        self.refresh_zone_list()
+        self.load_zone_form()
+        self.schedule_save()
+
+    def zone_add(self):
+        self.cfg["zones"].append(core.normalize_zone(dict(core.DEFAULT_ZONE, name=f"Zone {len(self.cfg['zones']) + 1}")))
+        self._select_new(len(self.cfg["zones"]) - 1)
+
+    def zone_dup(self):
+        if 0 <= self.sel < len(self.cfg["zones"]):
+            src = self.cfg["zones"][self.sel]
+            z = dict(src, name=src["name"] + " copy", enabled=False, region=list(src["region"]))
+            self.cfg["zones"].insert(self.sel + 1, z)
+            self._select_new(self.sel + 1)
+
+    def zone_del(self):
+        if 0 <= self.sel < len(self.cfg["zones"]):
+            if not messagebox.askyesno(APP, f"Delete zone '{self.cfg['zones'][self.sel]['name']}'?"):
+                return
+            self.cfg["zones"].pop(self.sel)
+            self._select_new(min(self.sel, len(self.cfg["zones"]) - 1))
+
+    def zone_move(self, d):
+        j = self.sel + d
+        zs = self.cfg["zones"]
+        if 0 <= self.sel < len(zs) and 0 <= j < len(zs):
+            zs[self.sel], zs[j] = zs[j], zs[self.sel]
+            self._select_new(j)
+
+    def set_region(self, vals):
+        if not (0 <= self.sel < len(self.cfg["zones"])):
+            return
+        self._loading_form = True
+        for v, val in zip(self.region_vars, vals):
+            v.set(f"{val:.3f}")
+        self._loading_form = False
+        self.on_zone_field()
+
+    # region drag on preview
+    def _norm(self, e):
+        w, h = self._preview_size
+        return min(max(e.x / w, 0), 1), min(max(e.y / h, 0), 1)
+
+    def drag_start(self, e):
+        if 0 <= self.sel < len(self.cfg["zones"]):
+            self._drag = self._norm(e)
+
+    def drag_move(self, e):
+        if self._drag:
+            self._apply_drag(self._drag, self._norm(e))
+
+    def drag_end(self, e):
+        if self._drag:
+            self._apply_drag(self._drag, self._norm(e))
+            self._drag = None
+
+    def _apply_drag(self, a, b):
+        x0, x1 = sorted((a[0], b[0]))
+        y0, y1 = sorted((a[1], b[1]))
+        if x1 - x0 >= 0.01 and y1 - y0 >= 0.01:
+            self.set_region((x0, y0, x1 - x0, y1 - y0))
+
+    def on_key(self, e):
+        if isinstance(e.widget, (tk.Entry, ttk.Entry, ttk.Combobox, tk.Listbox)):
+            return
+        k = e.keysym.lower()
+        if k == "space":
+            self.toggle_pause()
+        elif k == "n":
+            self.engine.step(1)
+        elif k == "p":
+            self.engine.step(-1)
+        elif k == "t":
+            self.toggle_test()
+        elif k == "b":
+            self.toggle_blackout()
+
+    # ------------------------------------------------------------ render ----
+    def loop(self):
+        now = time.perf_counter()
+        dt = min(now - self._last, 0.25)
+        self._last = now
+        try:
+            self.engine.tick(dt)
+            self._frame_n += 1
+            if self._frame_n % 2 == 0:
+                self.draw()
+        except Exception as e:  # never let a bad frame kill the show
+            self.status.configure(text=f"Error: {e}")
+        spent = (time.perf_counter() - now) * 1000
+        self.root.after(max(1, int(1000 / self.cfg["fps"] - spent)), self.loop)
+
+    def draw(self):
+        eng, cfg = self.engine, self.cfg
+        H, W = eng.canvas.shape[:2]
+        pw = PREVIEW_W
+        ph = max(1, int(pw * H / W))
+        self._preview_size = (pw, ph)
+        if eng.test_mode:
+            view = np.full((ph, pw, 3), 25, np.uint8)
+            cv2.putText(view, f"TEST PATTERN  ({eng.test_label})", (20, ph // 2), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.8, (200, 200, 200), 1, cv2.LINE_AA)
+        else:
+            view = cv2.resize(eng.canvas, (pw, ph), interpolation=cv2.INTER_AREA)
+        for i, z in enumerate(cfg["zones"]):
+            if not z["enabled"] and i != self.sel:
+                continue
+            x, y, w, h = z["region"]
+            col = ZONE_COLORS[i % len(ZONE_COLORS)]
+            p0 = (int(x * pw), int(y * ph))
+            p1 = (int((x + w) * pw) - 1, int((y + h) * ph) - 1)
+            cv2.rectangle(view, p0, p1, col, 2 if i == self.sel else 1)
+            cv2.putText(view, f"{i + 1}", (p0[0] + 4, p0[1] + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 1, cv2.LINE_AA)
+        self._src_img = to_photo(view)
+        self.src_label.configure(image=self._src_img)
+
+        # selected zone drawn as bulbs
+        zimg = np.full((40, pw, 3), 15, np.uint8)
+        title = "No zone selected"
+        if 0 <= self.sel < len(cfg["zones"]):
+            z = cfg["zones"][self.sel]
+            grid = eng.zone_grids[self.sel] if self.sel < len(eng.zone_grids) else None
+            title = f"ZONE {self.sel + 1}: {z['name']}  —  {z['rows']} × {z['cols']}  {z['layout']}"
+            if grid is None:
+                title += "  (disabled)"
+                grid = np.zeros((z["rows"], z["cols"], 3), np.uint8)
+            rows, cols = grid.shape[:2]
+            cell = max(3, min(28, pw // cols, 260 // rows))
+            zimg = np.full((rows * cell, cols * cell, 3), 12, np.uint8)
+            shown = core.build_lut(cfg["brightness"], 1.0)[grid]
+            if set(z["layout"]) <= set("LD0"):  # single-colour bulbs: show warm white
+                lum = cv2.cvtColor(np.ascontiguousarray(shown), cv2.COLOR_BGR2GRAY).astype(np.float32) / 255
+                shown = (lum[..., None] * np.array([150, 210, 255], np.float32)).astype(np.uint8)
+            rad = max(1, int(cell * 0.42))
+            for r in range(rows):
+                for c in range(cols):
+                    cv2.circle(zimg, (c * cell + cell // 2, r * cell + cell // 2), rad,
+                               tuple(int(v) for v in shown[r, c]), -1, cv2.LINE_AA)
+        self.zone_title.configure(text=title)
+        self._zone_img = to_photo(zimg)
+        self.zone_label.configure(image=self._zone_img)
+
+        flags = [f for f, on in (("PAUSED", eng.paused), ("BLACKOUT", eng.blackout)) if on]
+        self.pause_btn.configure(text="Resume" if eng.paused else "Pause")
+        self.bo_btn.configure(text="Blackout ON" if eng.blackout else "Blackout")
+        self.test_btn.configure(text="Test pattern ON" if eng.test_mode else "Test pattern")
+        live = sum(1 for z in cfg["zones"] if z["enabled"])
+        net_err = ("   NET ERROR: " + "; ".join(f"{k} {v}" for k, v in eng.net.errors.items())) if eng.net.errors else ""
+        self.status.configure(text=(
+            f"▶ {eng.current_name()}   {' '.join(flags)}\n"
+            f"{live} zone(s) live · {eng.packets_last_frame} universes/frame · {cfg['fps']:.0f} fps · "
+            f"bri {cfg['brightness']:.2f}{net_err}"))
+
+    def quit(self):
+        try:
+            self.engine.all_dark()
+        finally:
+            self.save_now()
+            self.root.destroy()
+
+
+def main():
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
