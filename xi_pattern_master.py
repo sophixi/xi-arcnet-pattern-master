@@ -146,7 +146,7 @@ class App:
         nb.add(f, text="Adjust")
         self.vars = {}
         ttk.Label(f, text="LOOK", foreground="#777").pack(anchor="w")
-        self._slider(f, "Master brightness", "brightness", 0, 1)
+        self._slider(f, "Master brightness  (0 black · 0.5 normal · 1 white)", "brightness", 0, 1)
         self._slider(f, "Contrast", "contrast", 0, 3)
         self.v_gray = tk.BooleanVar(value=self.cfg["grayscale"])
         ttk.Checkbutton(f, text="Grayscale (black & white source)", variable=self.v_gray,
@@ -159,6 +159,16 @@ class App:
         self._slider(f, "Colour amount (0 = white / original)", "tint", 0, 1)
 
         ttk.Label(f, text="PATTERNS & MOTION", foreground="#777").pack(anchor="w", pady=(14, 0))
+        frow = ttk.Frame(f)
+        frow.pack(fill="x", pady=(6, 0))
+        ttk.Label(frow, text="Frame rate").pack(side="left")
+        self.v_fps = tk.StringVar(value=f"{self.cfg['fps']} fps")
+        fcb = ttk.Combobox(frow, textvariable=self.v_fps, values=[f"{o} fps" for o in core.FPS_OPTIONS],
+                           width=8, state="readonly")
+        fcb.pack(side="left", padx=4)
+        fcb.bind("<<ComboboxSelected>>", lambda e: self.set_global("fps", int(self.v_fps.get().split()[0])))
+        self.fps_label = ttk.Label(frow, text="", foreground="#777")
+        self.fps_label.pack(side="left", padx=6)
         self._slider(f, "Pattern speed", "pattern_speed", 0, 3)
         self._slider(f, "Pattern scale", "pattern_scale", 0.25, 3)
         self._slider(f, "Pan speed (screens / sec)", "pan_speed", 0, 1)
@@ -270,8 +280,7 @@ class App:
         f = ttk.Frame(nb, padding=8)
         nb.add(f, text="Settings")
         self.sv = {}
-        rows = [("bind_ip", "Send from local IP (blank = auto)"), ("fps", f"Output FPS (1-{core.MAX_FPS})"),
-                ("gamma", "Gamma (1 = linear)"), ("canvas_w", "Canvas width"), ("canvas_h", "Canvas height"),
+        rows = [("bind_ip", "Send from local IP (blank = auto)"), ("gamma", "Gamma (1 = linear)"), ("canvas_w", "Canvas width"), ("canvas_h", "Canvas height"),
                 ("media_folder", "Media folder")]
         for i, (k, label) in enumerate(rows):
             ttk.Label(f, text=label).grid(row=i, column=0, sticky="w", pady=2)
@@ -383,6 +392,7 @@ class App:
         self.v_dir.set(self.cfg["pan_dir"])
         self.v_fit.set(self.cfg["fit"])
         self.v_gray.set(self.cfg["grayscale"])
+        self.v_fps.set(f"{self.cfg['fps']} fps")
         self.sel = 0 if self.cfg["zones"] else -1
         self.engine.rescan()
         self.refresh_playlist()
@@ -605,7 +615,7 @@ class App:
             rows, cols = grid.shape[:2]
             cell = max(3, min(28, pw // cols, 260 // rows))
             zimg = np.full((rows * cell, cols * cell, 3), 12, np.uint8)
-            shown = core.build_lut(cfg["brightness"], 1.0)[grid]
+            shown = grid  # already has contrast/brightness applied
             if set(z["layout"]) <= set("LD0"):  # white-only bulbs: show brightness in white
                 lum = cv2.cvtColor(np.ascontiguousarray(shown), cv2.COLOR_BGR2GRAY)
                 shown = cv2.cvtColor(lum, cv2.COLOR_GRAY2BGR)
@@ -624,10 +634,11 @@ class App:
         self.test_btn.configure(text="Test pattern ON" if eng.test_mode else "Test pattern")
         live = sum(1 for z in cfg["zones"] if z["enabled"])
         net_err = ("   NET ERROR: " + "; ".join(f"{k} {v}" for k, v in eng.net.errors.items())) if eng.net.errors else ""
+        self.fps_label.configure(text=f"actual {self.actual_fps:.0f}")
         self.status.configure(text=(
             f"▶ {eng.current_name()}   {' '.join(flags)}\n"
             f"{live} zone(s) live · {eng.packets_last_frame} universes/frame · "
-            f"{self.actual_fps:.0f}/{cfg['fps']:.0f} fps · "
+            f"{self.actual_fps:.0f}/{cfg['fps']} fps · "
             f"bri {cfg['brightness']:.2f} · contrast {cfg['contrast']:.2f}{' · grayscale' if cfg['grayscale'] else ''}{net_err}"))
 
     def quit(self):

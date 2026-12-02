@@ -30,6 +30,8 @@ VIDEO_EXT = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".gif", ".wmv", ".
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
 PAN_DIRS = ["left", "right", "up", "down"]
 MAX_FPS = 120
+FPS_OPTIONS = [12, 24, 30, 60, 120]
+CONFIG_VERSION = 2
 FIT_MODES = ["crop", "stretch"]
 
 # Fixture layout letters, one per DMX channel of a single pixel/fixture:
@@ -59,8 +61,9 @@ DEFAULT_ZONE = {
 
 DEFAULT_CONFIG = {
     "bind_ip": "",               # local NIC to send from ("" = OS default)
-    "fps": 40,
-    "brightness": 0.8,
+    "config_version": CONFIG_VERSION,
+    "fps": 60,                   # one of FPS_OPTIONS
+    "brightness": 0.5,           # 0 = full black, 0.5 = unchanged, 1 = full white
     "contrast": 1.0,             # 1 = unchanged; >1 punchier, <1 flatter
     "hue": 30.0,                 # colourise hue (degrees) for RGB zones
     "tint": 0.0,                 # colour amount 0..1 for RGB zones (0 = white / original colour)
@@ -135,7 +138,12 @@ def normalize_config(c):
     out = copy.deepcopy(DEFAULT_CONFIG)
     out.update({k: v for k, v in c.items() if k in DEFAULT_CONFIG and k != "zones"})
     out["zones"] = [normalize_zone(z) for z in c.get("zones", out["zones"])]
-    out["fps"] = clamp(float(out["fps"]), 1, MAX_FPS)
+    fps = clamp(float(out["fps"]), 1, MAX_FPS)
+    out["fps"] = min(FPS_OPTIONS, key=lambda o: abs(o - fps))
+    if int(c.get("config_version", 1)) < 2:  # brightness used to be a 0-1 dimmer
+        out["brightness"] = 0.5
+        out["fps"] = 60
+    out["config_version"] = CONFIG_VERSION
     out["brightness"] = clamp(float(out["brightness"]), 0, 1)
     out["gamma"] = clamp(float(out["gamma"]), 0.2, 4.0)
     out["pan_speed"] = clamp(float(out["pan_speed"]), 0, 5)
@@ -399,11 +407,15 @@ def sample_zone(canvas, z):
     return cv2.resize(crop, (z["cols"], z["rows"]), interpolation=cv2.INTER_AREA)
 
 
-def apply_contrast(img, k):
-    if abs(k - 1.0) < 1e-3:
-        return img
-    lut = np.clip((np.arange(256, dtype=np.float32) - 127.5) * k + 127.5, 0, 255).astype(np.uint8)
-    return lut[img]
+def look_lut(contrast, brightness):
+    """Contrast around mid-grey, then brightness: 0 = black, 0.5 = unchanged, 1 = white."""
+    x = (np.arange(256, dtype=np.float32) - 127.5) * contrast + 127.5
+    x = np.clip(x, 0, 255)
+    if brightness <= 0.5:
+        x = x * (brightness / 0.5)
+    else:
+        x = x + (255 - x) * ((brightness - 0.5) / 0.5)
+    return np.clip(np.round(x), 0, 255).astype(np.uint8)
 
 
 def tint_color(hue, amount):
@@ -425,9 +437,10 @@ def is_color_layout(layout):
     return any(ch in layout for ch in "RGBWA")
 
 
-def build_lut(brightness, gamma):
+def build_lut(gamma):
+    """Output gamma for the bulbs (0 stays 0, 255 stays 255)."""
     x = np.arange(256) / 255.0
-    return np.clip((x ** gamma) * brightness * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    return np.clip((x ** gamma) * 255.0 + 0.5, 0, 255).astype(np.uint8)
 
 
 def encode_pixels(grid_bgr, layout, lut):
@@ -533,6 +546,8 @@ class Engine:
         self.zone_grids = []
         self.packets_last_frame = 0
         self._lut_key = None
+        self._look_key = None
+        self.adjusted = self.canvas
         self._lut = None
         self.rescan()
 
@@ -579,11 +594,18 @@ class Engine:
 
     # frame
     def lut(self):
-        key = (self.cfg["brightness"], self.cfg["gamma"])
+        key = self.cfg["gamma"]
         if key != self._lut_key:
-            self._lut = build_lut(*key)
+            self._lut = build_lut(key)
             self._lut_key = key
         return self._lut
+
+    def look(self):
+        key = (self.cfg["contrast"], self.cfg["brightness"])
+        if key != self._look_key:
+            self._look = look_lut(*key)
+            self._look_key = key
+        return self._look
 
     def tick(self, dt):
         cfg = self.cfg
@@ -597,11 +619,12 @@ class Engine:
                     frame = self.source.render(dt, cfg)
                     if cfg["grayscale"]:
                         frame = cv2.cvtColor(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
-                    self.canvas = apply_contrast(frame, cfg["contrast"])
+                    self.canvas = frame
                 except Exception as e:  # keep the show running
                     self.error = str(e)
         if self.canvas.shape[:2] != (H, W):
             self.canvas = cv2.resize(self.canvas, (W, H))
+        self.adjusted = self.look()[self.canvas]  # contrast + brightness
 
         buffers = {}  # (ip, port) -> bytearray(512), used length
         self.zone_grids = []
@@ -613,7 +636,7 @@ class Engine:
             if self.test_mode:
                 grid, self.test_label = test_grid(z["rows"], z["cols"], self.test_t)
             else:
-                grid = sample_zone(self.canvas, z)
+                grid = sample_zone(self.adjusted, z)
             if cfg["tint"] > 0 and is_color_layout(z["layout"]) and not self.test_mode:
                 grid = colorize(grid, cfg["hue"], cfg["tint"])
             if z["brightness"] < 1.0:
@@ -640,8 +663,8 @@ class Engine:
     def preview_canvas(self):
         """Canvas as shown in the source preview (tinted when colour is in use)."""
         if self.cfg["tint"] > 0:
-            return colorize(self.canvas, self.cfg["hue"], self.cfg["tint"])
-        return self.canvas
+            return colorize(self.adjusted, self.cfg["hue"], self.cfg["tint"])
+        return self.adjusted
 
     def all_dark(self):
         bo, self.blackout = self.blackout, True

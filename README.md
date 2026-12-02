@@ -11,7 +11,7 @@ Plays looping video or panning images onto the XI pixel array, plus any other Ar
 | Net / Sub-Net | 0 / 3 |
 | Universes | 0–11 (one per row) |
 | Pixels | 12 rows × 35, single-channel luminance (L, 0–255) |
-| Frame rate | 40 fps default, up to 120 (Settings tab) |
+| Frame rate | 12 / 24 / 30 / 60 / 120 fps (Adjust tab), default 60 |
 
 Every value is editable in the app (**Zones** tab) and saved to `xi_config.json`.
 
@@ -33,7 +33,7 @@ Install Python 3.10+ (tick **Add python.exe to PATH**), run `setup_windows.bat` 
 
 - **Play tab:** drop `.mp4 / .mov / .gif` (looping video) or `.png / .jpg` (panning images) into `media\`, then press Rescan. Double-click a file to play it. This tab also has brightness, pan speed, pan direction and the video fit mode.
 - **Built-in patterns (◆):** listed at the top of the playlist. All are grayscale: Noise, Caustics, Plasma, Stripes, Diagonal Stripes, Row Cascade (offset), Row Cascade (random), Row Wave, Column Rain, Scanner, Ripples, Sparkle, Static and Breathe. The **Pattern speed** and **Pattern scale** sliders adjust them. Per-bulb patterns (cascades, rain, scanner, sparkle, static) draw at the first enabled zone's resolution, so each bulb gets a crisp value.
-- **Adjust tab:** master brightness, **contrast**, grayscale, pattern speed and scale, pan speed and direction, video fit, and **Reset look**.
+- **Adjust tab:** frame rate, master brightness (0 = black, 0.5 = unchanged, 1 = white; applied after contrast), **contrast**, grayscale, pattern speed and scale, pan speed and direction, video fit, and **Reset look**.
 - **Hue + Colour amount:** colours the source for zones with colour channels (RGB/RGBW pars, bars). Zones using `L` (the white main array) are never coloured and keep full brightness. Colour amount 0 means white, or the original colour when grayscale is off.
 - **Grayscale checkbox:** on by default. Converts every video and image to black and white before output and preview, to match the white-only bulbs.
 - **Test pattern:** lights each row in turn (pixel 1 full, the rest dim), then each column. Use it to check universe order and wiring direction before a show.
