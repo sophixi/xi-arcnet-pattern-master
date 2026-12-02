@@ -11,6 +11,7 @@ Plays looping video or panning images onto the XI pixel array, plus any other Ar
 | Net / Sub-Net | 0 / 3 |
 | Universes | 0–11 (one per row) |
 | Pixels | 12 rows × 35, single-channel luminance (L, 0–255) |
+| Frame rate | 40 fps default, up to 120 (Settings tab) |
 
 Every value is editable in the app (**Zones** tab) and saved to `xi_config.json`.
 

@@ -8,6 +8,7 @@ and any other Art-Net DMX fixtures, organised as zones. Runs fully offline.
 Settings live in xi_config.json next to this file and are saved automatically.
 Keys (when not typing in a field): space pause, n/p next/prev, t test, b blackout.
 """
+import math
 import os
 import sys
 import time
@@ -23,6 +24,17 @@ APP = "XI Pattern Master"
 HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 CONFIG_PATH = os.path.join(HERE, "xi_config.json")
 PREVIEW_W = 840
+PREVIEW_FPS = 30
+
+
+def high_res_timer():
+    """Windows sleeps in ~15.6 ms steps by default, which caps output near 64 fps."""
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            ctypes.windll.winmm.timeBeginPeriod(1)
+        except Exception:
+            pass
 LAYOUT_PRESETS = ["L", "RGB", "GRB", "BRG", "RGBW", "GRBW", "DRGB", "DRGBW", "DRGB0", "RGBA", "RGBWA"]
 ZONE_COLORS = [(0, 200, 255), (255, 160, 0), (120, 255, 120), (255, 90, 200), (90, 160, 255), (230, 230, 90)]
 
@@ -46,8 +58,9 @@ class App:
         self._save_pending = None
         self._drag = None
         self._preview_size = (PREVIEW_W, 1)
-        self._frame_n = 0
-        self._last = time.perf_counter()
+        self._last = self._next = self._fps_t = self._last_draw = time.perf_counter()
+        self._fps_n = 0
+        self.actual_fps = 0.0
 
         root.title(APP)
         root.configure(bg="#111")
@@ -257,7 +270,7 @@ class App:
         f = ttk.Frame(nb, padding=8)
         nb.add(f, text="Settings")
         self.sv = {}
-        rows = [("bind_ip", "Send from local IP (blank = auto)"), ("fps", "Output FPS (1-60)"),
+        rows = [("bind_ip", "Send from local IP (blank = auto)"), ("fps", f"Output FPS (1-{core.MAX_FPS})"),
                 ("gamma", "Gamma (1 = linear)"), ("canvas_w", "Canvas width"), ("canvas_h", "Canvas height"),
                 ("media_folder", "Media folder")]
         for i, (k, label) in enumerate(rows):
@@ -541,13 +554,19 @@ class App:
         self._last = now
         try:
             self.engine.tick(dt)
-            self._frame_n += 1
-            if self._frame_n % 2 == 0:
+            self._fps_n += 1
+            if now - self._fps_t >= 1.0:
+                self.actual_fps = self._fps_n / (now - self._fps_t)
+                self._fps_n, self._fps_t = 0, now
+            if now - self._last_draw >= 1 / PREVIEW_FPS:  # preview is capped; output is not
+                self._last_draw = now
                 self.draw()
         except Exception as e:  # never let a bad frame kill the show
             self.status.configure(text=f"Error: {e}")
-        spent = (time.perf_counter() - now) * 1000
-        self.root.after(max(1, int(1000 / self.cfg["fps"] - spent)), self.loop)
+        # fixed-rate schedule: never faster than the FPS setting, no drift
+        period = 1.0 / min(self.cfg["fps"], core.MAX_FPS)
+        self._next = max(self._next + period, time.perf_counter())
+        self.root.after(max(1, math.ceil((self._next - time.perf_counter()) * 1000)), self.loop)
 
     def draw(self):
         eng, cfg = self.engine, self.cfg
@@ -607,7 +626,8 @@ class App:
         net_err = ("   NET ERROR: " + "; ".join(f"{k} {v}" for k, v in eng.net.errors.items())) if eng.net.errors else ""
         self.status.configure(text=(
             f"▶ {eng.current_name()}   {' '.join(flags)}\n"
-            f"{live} zone(s) live · {eng.packets_last_frame} universes/frame · {cfg['fps']:.0f} fps · "
+            f"{live} zone(s) live · {eng.packets_last_frame} universes/frame · "
+            f"{self.actual_fps:.0f}/{cfg['fps']:.0f} fps · "
             f"bri {cfg['brightness']:.2f} · contrast {cfg['contrast']:.2f}{' · grayscale' if cfg['grayscale'] else ''}{net_err}"))
 
     def quit(self):
@@ -650,6 +670,7 @@ def main():
     if "--selftest" in sys.argv:
         selftest()
         return
+    high_res_timer()
     root = tk.Tk()
     App(root)
     root.mainloop()

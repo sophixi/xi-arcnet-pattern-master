@@ -29,6 +29,7 @@ PATTERN_PREFIX = "pattern:"
 VIDEO_EXT = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".gif", ".wmv", ".mpg"}
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
 PAN_DIRS = ["left", "right", "up", "down"]
+MAX_FPS = 120
 FIT_MODES = ["crop", "stretch"]
 
 # Fixture layout letters, one per DMX channel of a single pixel/fixture:
@@ -134,7 +135,7 @@ def normalize_config(c):
     out = copy.deepcopy(DEFAULT_CONFIG)
     out.update({k: v for k, v in c.items() if k in DEFAULT_CONFIG and k != "zones"})
     out["zones"] = [normalize_zone(z) for z in c.get("zones", out["zones"])]
-    out["fps"] = clamp(float(out["fps"]), 1, 60)
+    out["fps"] = clamp(float(out["fps"]), 1, MAX_FPS)
     out["brightness"] = clamp(float(out["brightness"]), 0, 1)
     out["gamma"] = clamp(float(out["gamma"]), 0.2, 4.0)
     out["pan_speed"] = clamp(float(out["pan_speed"]), 0, 5)
@@ -666,14 +667,14 @@ def main():
             u = zone_universes(z)
             print(f"{z['name']}: {z['ip']} {fmt_port(u[0])}..{fmt_port(u[-1])} "
                   f"{z['rows']}x{z['cols']} {z['layout']}  {'; '.join(zone_problems(z))}")
-    dt = 1 / cfg["fps"]
-    t0 = last = time.perf_counter()
+    t0 = last = nxt = time.perf_counter()
     try:
         while not a.seconds or time.perf_counter() - t0 < a.seconds:
             now = time.perf_counter()
             eng.tick(now - last)
             last = now
-            time.sleep(max(0, dt - (time.perf_counter() - now)))
+            nxt = max(nxt + 1.0 / cfg["fps"], now)
+            time.sleep(max(0, nxt - time.perf_counter()))
     except KeyboardInterrupt:
         pass
     eng.all_dark()
