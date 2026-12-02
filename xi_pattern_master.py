@@ -112,10 +112,10 @@ class App:
         self.bo_btn = ttk.Button(bar2, text="Blackout", command=self.toggle_blackout)
         self.bo_btn.pack(side="left", expand=True, fill="x")
 
-        ttk.Label(f, text="Media (double-click to play)").pack(anchor="w")
+        ttk.Label(f, text="Patterns ◆ and media (double-click to play)").pack(anchor="w")
         lf = ttk.Frame(f)
         lf.pack(fill="both", expand=True)
-        self.playlist = tk.Listbox(lf, height=12, activestyle="none", exportselection=False)
+        self.playlist = tk.Listbox(lf, height=9, activestyle="none", exportselection=False)
         sb = ttk.Scrollbar(lf, command=self.playlist.yview)
         self.playlist.configure(yscrollcommand=sb.set)
         self.playlist.pack(side="left", fill="both", expand=True)
@@ -130,6 +130,10 @@ class App:
         self.v_pan = tk.DoubleVar(value=self.cfg["pan_speed"])
         self._slider(f, "Master brightness", self.v_bri, 0, 1, "brightness")
         self._slider(f, "Pan speed (screens / sec)", self.v_pan, 0, 1, "pan_speed")
+        self.v_pspeed = tk.DoubleVar(value=self.cfg["pattern_speed"])
+        self.v_pscale = tk.DoubleVar(value=self.cfg["pattern_scale"])
+        self._slider(f, "Pattern speed", self.v_pspeed, 0, 3, "pattern_speed")
+        self._slider(f, "Pattern scale", self.v_pscale, 0.25, 3, "pattern_scale")
         self.v_gray = tk.BooleanVar(value=self.cfg["grayscale"])
         ttk.Checkbutton(f, text="Grayscale (black & white output)", variable=self.v_gray,
                         command=lambda: self.set_global("grayscale", self.v_gray.get())).pack(anchor="w", pady=(8, 0))
@@ -270,7 +274,7 @@ class App:
     def refresh_playlist(self):
         self.playlist.delete(0, "end")
         for p in self.engine.playlist:
-            self.playlist.insert("end", os.path.basename(p))
+            self.playlist.insert("end", core.display_name(p))
 
     def rescan(self):
         self.engine.rescan()
@@ -332,6 +336,8 @@ class App:
         self.v_dir.set(self.cfg["pan_dir"])
         self.v_fit.set(self.cfg["fit"])
         self.v_gray.set(self.cfg["grayscale"])
+        self.v_pspeed.set(self.cfg["pattern_speed"])
+        self.v_pscale.set(self.cfg["pattern_scale"])
         self.sel = 0 if self.cfg["zones"] else -1
         self.engine.rescan()
         self.refresh_playlist()
@@ -594,7 +600,12 @@ def selftest():
     cfg = core.normalize_config({"media_folder": d})
     cfg["zones"][0]["ip"] = "127.0.0.1"
     eng = core.Engine(cfg, d)
-    assert eng.source is not None, f"video decode failed: {eng.error}"
+    for i, entry in enumerate(eng.playlist):  # every pattern renders
+        eng.load(i)
+        assert eng.source is not None, f"{entry}: {eng.error}"
+        eng.tick(0.05)
+    eng.load(eng.playlist.index(clip))
+    assert eng.source is not None and eng.source.kind == "video", f"video decode failed: {eng.error}"
     for _ in range(5):
         eng.tick(0.05)
     assert eng.packets_last_frame == 12, eng.packets_last_frame

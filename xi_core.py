@@ -22,6 +22,10 @@ import time
 import cv2
 import numpy as np
 
+import xi_patterns
+
+PATTERN_PREFIX = "pattern:"
+
 VIDEO_EXT = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".gif", ".wmv", ".mpg"}
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
 PAN_DIRS = ["left", "right", "up", "down"]
@@ -60,6 +64,8 @@ DEFAULT_CONFIG = {
     "pan_speed": 0.15,           # canvas widths (or heights) per second
     "pan_dir": "left",
     "fit": "crop",
+    "pattern_speed": 1.0,        # built-in patterns: time multiplier
+    "pattern_scale": 1.0,        # built-in patterns: feature size
     "grayscale": True,           # convert all media to black & white (white-only bulbs)
     "canvas_w": 350,             # master canvas size; aspect should match the main array
     "canvas_h": 120,
@@ -134,6 +140,8 @@ def normalize_config(c):
     if out["fit"] not in FIT_MODES:
         out["fit"] = "crop"
     out["grayscale"] = bool(out["grayscale"])
+    out["pattern_speed"] = clamp(float(out["pattern_speed"]), 0.0, 4.0)
+    out["pattern_scale"] = clamp(float(out["pattern_scale"]), 0.25, 4.0)
     out["canvas_w"] = clamp(int(out["canvas_w"]), 16, 4096)
     out["canvas_h"] = clamp(int(out["canvas_h"]), 16, 4096)
     return out
@@ -306,7 +314,44 @@ class PanSource:
         pass
 
 
+class PatternSource:
+    kind = "pattern"
+
+    def __init__(self, name):
+        self.name = name
+        self.path = PATTERN_PREFIX + name
+        self.p = xi_patterns.PATTERNS[name]()
+
+    def render(self, dt, cfg):
+        W, H = cfg["canvas_w"], cfg["canvas_h"]
+        self.p.step(dt, cfg["pattern_speed"])
+        sc = cfg["pattern_scale"]
+        if self.p.grid:
+            z = next((z for z in cfg["zones"] if z["enabled"]), None)
+            rows, cols = (z["rows"], z["cols"]) if z else (12, 35)
+            v = self.p.render(rows, cols, sc)
+            v = cv2.resize(np.ascontiguousarray(v, np.float32), (W, H), interpolation=cv2.INTER_NEAREST)
+        else:
+            v = self.p.render(H, W, sc)
+        g = (np.clip(v, 0, 1) * 255).astype(np.uint8)
+        return cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)
+
+    def close(self):
+        pass
+
+
+def display_name(entry):
+    if entry.startswith(PATTERN_PREFIX):
+        return "◆ " + entry[len(PATTERN_PREFIX):]
+    return os.path.basename(entry)
+
+
 def open_source(path):
+    if path.startswith(PATTERN_PREFIX):
+        name = path[len(PATTERN_PREFIX):]
+        if name not in xi_patterns.PATTERNS:
+            raise IOError(f"unknown pattern {name}")
+        return PatternSource(name)
     ext = os.path.splitext(path)[1].lower()
     if ext in VIDEO_EXT:
         return VideoSource(path)
@@ -465,7 +510,7 @@ class Engine:
 
     def rescan(self):
         cur = self.playlist[self.index] if self.playlist else None
-        self.playlist = scan_media(self.media_dir())
+        self.playlist = [PATTERN_PREFIX + n for n in xi_patterns.PATTERNS] + scan_media(self.media_dir())
         if cur in self.playlist:
             self.index = self.playlist.index(cur)
         else:
@@ -496,7 +541,7 @@ class Engine:
         if self.test_mode:
             return "TEST PATTERN"
         if self.source:
-            return os.path.basename(self.source.path)
+            return display_name(self.source.path)
         return self.error or "no media"
 
     # frame

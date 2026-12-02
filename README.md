@@ -31,6 +31,8 @@ Install Python 3.10+ (tick **Add python.exe to PATH**), run `setup_windows.bat` 
 ## Using it
 
 - **Play tab:** drop `.mp4 / .mov / .gif` (looping video) or `.png / .jpg` (panning images) into `media\`, then press Rescan. Double-click a file to play it. This tab also has brightness, pan speed, pan direction and the video fit mode.
+- **Built-in patterns (◆):** listed at the top of the playlist. All are grayscale: Noise, Caustics, Plasma, Stripes, Diagonal Stripes, Row Cascade (offset), Row Cascade (random), Row Wave, Column Rain, Scanner, Ripples, Sparkle, Static and Breathe. The **Pattern speed** and **Pattern scale** sliders adjust them. Per-bulb patterns (cascades, rain, scanner, sparkle, static) draw at the first enabled zone's resolution, so each bulb gets a crisp value.
+- **Grayscale checkbox:** on by default. Converts every video and image to black and white before output and preview, to match the white-only bulbs.
 - **Test pattern:** lights each row in turn (pixel 1 full, the rest dim), then each column. Use it to check universe order and wiring direction before a show.
 - **Zones tab:** each zone has its own IP, Net, Sub-Net, Universe, start channel, size, channel layout, serpentine/flip settings, brightness trim and **region**. The region is the part of the source image the zone samples. Set it by typing values or by click-dragging on the preview.
 - **Settings tab:** sending network adapter, FPS, gamma, canvas size, media folder, and config import/export.
@@ -52,5 +54,6 @@ Layout letters: `L` luminance · `R G B W` colour · `A` amber · `D` fixed 255 
 ## Files
 
 - `xi_pattern_master.py`: the app (Tkinter UI)
+- `xi_patterns.py`: built-in patterns
 - `xi_core.py`: engine (sources, zones, Art-Net). Running `python xi_core.py --headless` runs it without a window.
 - `xi_config.json`: your settings, created on first run (git-ignored)
