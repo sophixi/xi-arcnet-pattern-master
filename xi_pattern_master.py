@@ -130,6 +130,9 @@ class App:
         self.v_pan = tk.DoubleVar(value=self.cfg["pan_speed"])
         self._slider(f, "Master brightness", self.v_bri, 0, 1, "brightness")
         self._slider(f, "Pan speed (screens / sec)", self.v_pan, 0, 1, "pan_speed")
+        self.v_gray = tk.BooleanVar(value=self.cfg["grayscale"])
+        ttk.Checkbutton(f, text="Grayscale (black & white output)", variable=self.v_gray,
+                        command=lambda: self.set_global("grayscale", self.v_gray.get())).pack(anchor="w", pady=(8, 0))
         row = ttk.Frame(f)
         row.pack(fill="x", pady=4)
         ttk.Label(row, text="Pan direction").pack(side="left")
@@ -328,6 +331,7 @@ class App:
         self.v_pan.set(self.cfg["pan_speed"])
         self.v_dir.set(self.cfg["pan_dir"])
         self.v_fit.set(self.cfg["fit"])
+        self.v_gray.set(self.cfg["grayscale"])
         self.sel = 0 if self.cfg["zones"] else -1
         self.engine.rescan()
         self.refresh_playlist()
@@ -545,9 +549,9 @@ class App:
             cell = max(3, min(28, pw // cols, 260 // rows))
             zimg = np.full((rows * cell, cols * cell, 3), 12, np.uint8)
             shown = core.build_lut(cfg["brightness"], 1.0)[grid]
-            if set(z["layout"]) <= set("LD0"):  # single-colour bulbs: show warm white
-                lum = cv2.cvtColor(np.ascontiguousarray(shown), cv2.COLOR_BGR2GRAY).astype(np.float32) / 255
-                shown = (lum[..., None] * np.array([150, 210, 255], np.float32)).astype(np.uint8)
+            if set(z["layout"]) <= set("LD0"):  # white-only bulbs: show brightness in white
+                lum = cv2.cvtColor(np.ascontiguousarray(shown), cv2.COLOR_BGR2GRAY)
+                shown = cv2.cvtColor(lum, cv2.COLOR_GRAY2BGR)
             rad = max(1, int(cell * 0.42))
             for r in range(rows):
                 for c in range(cols):
@@ -566,7 +570,7 @@ class App:
         self.status.configure(text=(
             f"▶ {eng.current_name()}   {' '.join(flags)}\n"
             f"{live} zone(s) live · {eng.packets_last_frame} universes/frame · {cfg['fps']:.0f} fps · "
-            f"bri {cfg['brightness']:.2f}{net_err}"))
+            f"bri {cfg['brightness']:.2f}{' · grayscale' if cfg['grayscale'] else ''}{net_err}"))
 
     def quit(self):
         try:

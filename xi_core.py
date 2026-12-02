@@ -60,6 +60,7 @@ DEFAULT_CONFIG = {
     "pan_speed": 0.15,           # canvas widths (or heights) per second
     "pan_dir": "left",
     "fit": "crop",
+    "grayscale": True,           # convert all media to black & white (white-only bulbs)
     "canvas_w": 350,             # master canvas size; aspect should match the main array
     "canvas_h": 120,
     "media_folder": "media",
@@ -132,6 +133,7 @@ def normalize_config(c):
         out["pan_dir"] = "left"
     if out["fit"] not in FIT_MODES:
         out["fit"] = "crop"
+    out["grayscale"] = bool(out["grayscale"])
     out["canvas_w"] = clamp(int(out["canvas_w"]), 16, 4096)
     out["canvas_h"] = clamp(int(out["canvas_h"]), 16, 4096)
     return out
@@ -514,7 +516,10 @@ class Engine:
                 self.test_t += dt
             elif self.source:
                 try:
-                    self.canvas = self.source.render(dt, cfg)
+                    frame = self.source.render(dt, cfg)
+                    if cfg["grayscale"]:
+                        frame = cv2.cvtColor(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+                    self.canvas = frame
                 except Exception as e:  # keep the show running
                     self.error = str(e)
         if self.canvas.shape[:2] != (H, W):
