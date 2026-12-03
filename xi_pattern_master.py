@@ -24,7 +24,7 @@ APP = "XI Pattern Master"
 HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 CONFIG_PATH = os.path.join(HERE, "xi_config.json")
 PREVIEW_W = 840
-PREVIEW_FPS = 30
+PREVIEW_FPS = 20
 
 
 def high_res_timer():
@@ -121,6 +121,9 @@ class App:
         ttk.Button(bar, text="Next ▶", command=lambda: self.engine.step(1)).pack(side="left", expand=True, fill="x")
         bar2 = ttk.Frame(f)
         bar2.pack(fill="x", pady=(4, 8))
+        self.v_preview = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f, text="Show preview (untick during shows to save CPU)",
+                        variable=self.v_preview).pack(anchor="w", pady=(0, 4))
         self.test_btn = ttk.Button(bar2, text="Test pattern", command=self.toggle_test)
         self.test_btn.pack(side="left", expand=True, fill="x")
         self.bo_btn = ttk.Button(bar2, text="Blackout", command=self.toggle_blackout)
@@ -568,7 +571,9 @@ class App:
             if now - self._fps_t >= 1.0:
                 self.actual_fps = self._fps_n / (now - self._fps_t)
                 self._fps_n, self._fps_t = 0, now
-            if now - self._last_draw >= 1 / PREVIEW_FPS:  # preview is capped; output is not
+            if (self.v_preview.get() and now - self._last_draw >= 1 / PREVIEW_FPS
+                    and self.root.state() != "iconic"):
+                # preview is capped and skipped while minimised; output always runs at full rate
                 self._last_draw = now
                 self.draw()
         except Exception as e:  # never let a bad frame kill the show
@@ -612,18 +617,7 @@ class App:
             if grid is None:
                 title += "  (disabled)"
                 grid = np.zeros((z["rows"], z["cols"], 3), np.uint8)
-            rows, cols = grid.shape[:2]
-            cell = max(3, min(28, pw // cols, 260 // rows))
-            zimg = np.full((rows * cell, cols * cell, 3), 12, np.uint8)
-            shown = grid  # already has contrast/brightness applied
-            if set(z["layout"]) <= set("LD0"):  # white-only bulbs: show brightness in white
-                lum = cv2.cvtColor(np.ascontiguousarray(shown), cv2.COLOR_BGR2GRAY)
-                shown = cv2.cvtColor(lum, cv2.COLOR_GRAY2BGR)
-            rad = max(1, int(cell * 0.42))
-            for r in range(rows):
-                for c in range(cols):
-                    cv2.circle(zimg, (c * cell + cell // 2, r * cell + cell // 2), rad,
-                               tuple(int(v) for v in shown[r, c]), -1, cv2.LINE_AA)
+            zimg = self.bulbs(grid, z["layout"], pw)
         self.zone_title.configure(text=title)
         self._zone_img = to_photo(zimg)
         self.zone_label.configure(image=self._zone_img)
@@ -640,6 +634,24 @@ class App:
             f"{live} zone(s) live · {eng.packets_last_frame} universes/frame · "
             f"{self.actual_fps:.0f}/{cfg['fps']} fps · "
             f"bri {cfg['brightness']:.2f} · contrast {cfg['contrast']:.2f}{' · grayscale' if cfg['grayscale'] else ''}{net_err}"))
+
+    def bulbs(self, grid, layout, max_w):
+        """Draw a zone as round bulbs, vectorised (no per-bulb Python loop)."""
+        rows, cols = grid.shape[:2]
+        cell = max(3, min(28, max_w // cols, 260 // rows))
+        key = (cell, rows, cols)
+        if getattr(self, "_sprite_key", None) != key:  # build the bulb mask once per layout
+            yy, xx = np.mgrid[0:cell, 0:cell] + 0.5
+            d = np.hypot(xx - cell / 2, yy - cell / 2)
+            disc = np.clip(cell * 0.42 - d + 0.5, 0, 1)  # anti-aliased disc
+            m = np.tile(disc, (rows, cols))
+            self._mask = cv2.merge([(m * 255).astype(np.uint8)] * 3)
+            self._bg = cv2.merge([((1 - m) * 12).astype(np.uint8)] * 3)
+            self._sprite_key = key
+        if set(layout) <= set("LD0"):  # white-only bulbs: show brightness as white
+            grid = cv2.cvtColor(cv2.cvtColor(np.ascontiguousarray(grid), cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+        big = cv2.resize(np.ascontiguousarray(grid), (cols * cell, rows * cell), interpolation=cv2.INTER_NEAREST)
+        return cv2.add(cv2.multiply(big, self._mask, scale=1 / 255), self._bg)
 
     def quit(self):
         try:

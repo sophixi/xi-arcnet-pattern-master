@@ -251,9 +251,23 @@ class VideoSource:
 
     def __init__(self, path):
         self.path = path
-        self.cap = cv2.VideoCapture(path)
+        self.hw = False
+        self.cap = None
+        # Prefer GPU decoding (D3D11 / VAAPI / VideoToolbox via FFmpeg); fall back to CPU.
+        try:
+            cap = cv2.VideoCapture(path, cv2.CAP_FFMPEG,
+                                   [cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_ANY])
+            if cap.isOpened():
+                self.cap = cap
+                self.hw = int(cap.get(cv2.CAP_PROP_HW_ACCELERATION)) not in (0, int(cv2.VIDEO_ACCELERATION_NONE))
+        except (cv2.error, AttributeError, TypeError):
+            pass
+        if self.cap is None:
+            self.cap = cv2.VideoCapture(path)
         if not self.cap.isOpened():
             raise IOError(f"can't open video {os.path.basename(path)}")
+        self.fit_key = None
+        self.fitted = None
         fps = self.cap.get(cv2.CAP_PROP_FPS)
         self.dt = 1.0 / fps if fps and 1 < fps < 240 else 1 / 30
         self.acc = 0.0
@@ -262,24 +276,34 @@ class VideoSource:
         if self.frame is None:
             raise IOError(f"no frames in {os.path.basename(path)}")
 
-    def _read(self):
-        ok, f = self.cap.read()
+    def _read(self, decode=True):
+        """Advance one frame. decode=False skips colour conversion for frames we'd drop."""
+        ok = self.cap.grab()
         if not ok:
             self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-            ok, f = self.cap.read()
-        if ok:
-            self.frame = f
+            ok = self.cap.grab()
+        if ok and decode:
+            ok, f = self.cap.retrieve()
+            if ok:
+                self.frame = f
+                self.fit_key = None
+        return ok
 
     def render(self, dt, cfg):
         self.acc += dt
         steps = 0
         while self.acc >= self.dt and steps < 4:
             self.acc -= self.dt
-            self._read()
             steps += 1
         if self.acc > self.dt * 4:
             self.acc = 0.0
-        return fit_frame(self.frame, cfg["canvas_w"], cfg["canvas_h"], cfg["fit"])
+        for i in range(steps):  # only the last frame is converted; earlier ones are skipped
+            self._read(decode=(i == steps - 1))
+        key = (cfg["canvas_w"], cfg["canvas_h"], cfg["fit"])
+        if key != self.fit_key or self.fitted is None:  # resize only when the frame changes
+            self.fitted = fit_frame(self.frame, *key)
+            self.fit_key = key
+        return self.fitted
 
     def close(self):
         self.cap.release()
@@ -341,13 +365,18 @@ class PatternSource:
         W, H = cfg["canvas_w"], cfg["canvas_h"]
         self.p.step(dt, cfg["pattern_speed"])
         sc = cfg["pattern_scale"]
+        z = next((z for z in cfg["zones"] if z["enabled"]), None)
+        rows, cols = (z["rows"], z["cols"]) if z else (12, 35)
         if self.p.grid:
-            z = next((z for z in cfg["zones"] if z["enabled"]), None)
-            rows, cols = (z["rows"], z["cols"]) if z else (12, 35)
             v = self.p.render(rows, cols, sc)
             v = cv2.resize(np.ascontiguousarray(v, np.float32), (W, H), interpolation=cv2.INTER_NEAREST)
         else:
-            v = self.p.render(H, W, sc)
+            # Smooth patterns: compute at 4x the bulb resolution (not full canvas), then upscale.
+            # Bulbs average a 4x4 block each, so output is the same; the maths is ~6x cheaper.
+            w2, h2 = min(W, max(16, cols * 4)), min(H, max(16, rows * 4))
+            v = self.p.render(h2, w2, sc)
+            if (w2, h2) != (W, H):
+                v = cv2.resize(np.ascontiguousarray(v, np.float32), (W, H), interpolation=cv2.INTER_LINEAR)
         g = (np.clip(v, 0, 1) * 255).astype(np.uint8)
         return cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)
 
@@ -655,6 +684,16 @@ class Engine:
                 end = min(512, start + len(data))
                 entry[0][start:end] = data[:end - start]
                 entry[1] = max(entry[1], end)
+        if self.blackout:
+            # True blackout: full 512-channel zero frames to every universe any zone uses,
+            # enabled or not, so no channel on the node is left holding an old value.
+            for z in cfg["zones"]:
+                if not zone_problems(z):
+                    for addr in zone_universes(z):
+                        buffers[(z["ip"], addr)] = [bytearray(512), 512]
+            for v in buffers.values():
+                v[0][:] = bytes(512)
+                v[1] = 512
         for (ip, addr), (buf, used) in buffers.items():
             self.net.send(ip, addr, bytes(buf[:used]))
         self.net.end_frame()
@@ -668,7 +707,9 @@ class Engine:
 
     def all_dark(self):
         bo, self.blackout = self.blackout, True
-        self.tick(0)
+        for _ in range(3):  # UDP: send a few times so one dropped packet can't leave lights on
+            self.tick(0)
+            time.sleep(0.02)
         self.blackout = bo
 
 
