@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 
 import cv2
 import numpy as np
@@ -39,6 +39,29 @@ def high_res_timer():
             ctypes.windll.winmm.timeBeginPeriod(1)
         except Exception:
             pass
+
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def apply_startup(on):
+    """Start the exe at Windows login, minimised (HKCU Run key). Only for the Windows exe."""
+    if not (sys.platform.startswith("win") and getattr(sys, "frozen", False)):
+        return
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, APP, 0, winreg.REG_SZ, f'"{sys.executable}" --minimized')
+            else:
+                try:
+                    winreg.DeleteValue(k, APP)
+                except FileNotFoundError:
+                    pass
+    except OSError as e:
+        print(f"start with Windows not changed: {e}", file=sys.stderr)
+
+
 LAYOUT_PRESETS = ["L", "RGB", "GRB", "BRG", "RGBW", "GRBW", "DRGB", "DRGBW", "DRGB0", "RGBA", "RGBWA"]
 ZONE_COLORS = [(0, 200, 255), (255, 160, 0), (120, 255, 120), (255, 90, 200), (90, 160, 255), (230, 230, 90)]
 
@@ -74,6 +97,9 @@ class App:
         except tk.TclError:
             pass
         self._build()
+        apply_startup(self.cfg["start_with_windows"])
+        if "--minimized" in sys.argv:
+            root.iconify()
         self.refresh_playlist()
         self.refresh_zone_list()
         self.load_zone_form()
@@ -114,6 +140,8 @@ class App:
         nb = ttk.Notebook(right)
         nb.pack(fill="both", expand=True)
         self._build_play(nb)
+        self._build_areas(nb)
+        self._build_scenes(nb)
         self._build_adjust(nb)
         self._build_zones(nb)
         self._build_settings(nb)
@@ -151,6 +179,98 @@ class App:
         ttk.Button(bar3, text="Rescan", command=self.rescan).pack(side="left", expand=True, fill="x")
         ttk.Button(bar3, text="Open media folder", command=self.open_media_folder).pack(side="left", expand=True, fill="x")
 
+
+    def _build_areas(self, nb):
+        f = ttk.Frame(nb, padding=8)
+        nb.add(f, text="Areas")
+        self._area_loading = False
+        ttk.Label(f, text="DIMMERS", foreground="#777").pack(anchor="w")
+        row = ttk.Frame(f)
+        row.pack(fill="x")
+        ttk.Label(row, text="Master", width=12).pack(side="left")
+        self.v_master = tk.DoubleVar(value=self.cfg["master_level"])
+        ttk.Scale(row, from_=0, to=1, variable=self.v_master,
+                  command=lambda _=None: self.set_global("master_level", round(self.v_master.get(), 2))).pack(
+            side="left", fill="x", expand=True)
+        self.area_frame = ttk.Frame(f)
+        self.area_frame.pack(fill="x")
+        self._area_keys = None
+
+        ttk.Label(f, text="LOOK", foreground="#777").pack(anchor="w", pady=(14, 0))
+        lf = ttk.Frame(f)
+        lf.pack(fill="x")
+        self.lv = {}
+
+        def combo(r, label, key, values):
+            ttk.Label(lf, text=label).grid(row=r, column=0, sticky="w", pady=2)
+            v = tk.StringVar()
+            cb = ttk.Combobox(lf, textvariable=v, values=values, state="readonly", width=22)
+            cb.grid(row=r, column=1, sticky="we", pady=2)
+            cb.bind("<<ComboboxSelected>>", lambda e: self.on_look_field(key))
+            self.lv[key] = (v, cb)
+
+        combo(0, "Zone", "zone", [])
+        combo(1, "Shows", "mode", [core.LOOK_LABELS[m] for m in core.LOOK_MODES])
+        ttk.Label(lf, text="Colour").grid(row=2, column=0, sticky="w", pady=2)
+        cr = ttk.Frame(lf)
+        cr.grid(row=2, column=1, sticky="w")
+        self.sw1 = tk.Label(cr, width=3, bg="#ffffff", relief="groove")
+        self.sw1.pack(side="left")
+        self.btn_c1 = ttk.Button(cr, text="Pick…", command=lambda: self.pick_color("color"))
+        self.btn_c1.pack(side="left", padx=4)
+        ttk.Label(lf, text="Pattern dark end").grid(row=3, column=0, sticky="w", pady=2)
+        cr2 = ttk.Frame(lf)
+        cr2.grid(row=3, column=1, sticky="w")
+        self.sw2 = tk.Label(cr2, width=3, bg="#000000", relief="groove")
+        self.sw2.pack(side="left")
+        self.btn_c2 = ttk.Button(cr2, text="Pick…", command=lambda: self.pick_color("color2"))
+        self.btn_c2.pack(side="left", padx=4)
+        combo(4, "Pattern", "pattern", list(core.xi_patterns.PATTERNS))
+        combo(5, "Media file", "media", [])
+        for r, (key, label, lo, hi) in enumerate((("level", "Brightness", 0, 1), ("speed", "Speed", 0, 3),
+                                                  ("scale", "Size", 0.25, 3)), start=6):
+            ttk.Label(lf, text=label).grid(row=r, column=0, sticky="w", pady=2)
+            v = tk.DoubleVar(value=1.0)
+            sc = ttk.Scale(lf, from_=lo, to=hi, variable=v, command=lambda _=None, k=key: self.on_look_field(k))
+            sc.grid(row=r, column=1, sticky="we", pady=2)
+            self.lv[key] = (v, sc)
+        lf.columnconfigure(1, weight=1)
+        self.white_note = ttk.Label(f, text="", foreground="#777", wraplength=330, justify="left")
+        self.white_note.pack(anchor="w", pady=(6, 0))
+        self.refresh_areas()
+
+    def _build_scenes(self, nb):
+        f = ttk.Frame(nb, padding=8)
+        nb.add(f, text="Scenes")
+        ttk.Label(f, text="Double-click a scene to play it").pack(anchor="w")
+        self.scene_list = tk.Listbox(f, height=10, activestyle="none", exportselection=False)
+        self.scene_list.pack(fill="x")
+        self.scene_list.bind("<Double-Button-1>", lambda e: self.scene_play())
+        self.scene_list.bind("<<ListboxSelect>>", lambda e: self.load_scene_form())
+        bar = ttk.Frame(f)
+        bar.pack(fill="x", pady=4)
+        ttk.Button(bar, text="Play", command=self.scene_play).pack(side="left", expand=True, fill="x")
+        ttk.Button(bar, text="Save as new…", command=self.scene_new).pack(side="left", expand=True, fill="x")
+        ttk.Button(bar, text="Update", command=self.scene_update).pack(side="left", expand=True, fill="x")
+        bar2 = ttk.Frame(f)
+        bar2.pack(fill="x")
+        ttk.Button(bar2, text="Rename…", command=self.scene_rename).pack(side="left", expand=True, fill="x")
+        ttk.Button(bar2, text="Delete", command=self.scene_delete).pack(side="left", expand=True, fill="x")
+        form = ttk.Frame(f)
+        form.pack(fill="x", pady=(10, 0))
+        ttk.Label(form, text="Fade in (seconds)").grid(row=0, column=0, sticky="w")
+        self.v_fade = tk.StringVar()
+        ttk.Combobox(form, textvariable=self.v_fade, values=["0", "1", "2", "3", "5", "10"], width=6).grid(
+            row=0, column=1, sticky="w", padx=4)
+        self.v_fade.trace_add("write", lambda *_: self.on_scene_field())
+        self.v_renter = tk.BooleanVar()
+        ttk.Checkbutton(form, text="OK for renters", variable=self.v_renter,
+                        command=self.on_scene_field).grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        ttk.Label(f, text=("Save as new keeps every zone's current look. Update replaces the selected "
+                           "scene with what's showing now."), foreground="#777", wraplength=330,
+                  justify="left").pack(anchor="w", pady=(10, 0))
+        self._scene_loading = False
+        self.refresh_scenes()
 
     def _build_adjust(self, nb):
         f = ttk.Frame(nb, padding=8)
@@ -247,7 +367,8 @@ class App:
         form.pack(fill="x", pady=(6, 0))
         self.zv = {}
         fields = [
-            ("name", "Name", "str"), ("enabled", "Enabled", "bool"), ("ip", "Node IP", "str"),
+            ("name", "Name", "str"), ("area", "Area (e.g. Bar)", "str"), ("enabled", "Enabled", "bool"),
+            ("ip", "Node IP", "str"),
             ("net", "Net (0-127)", "int"), ("subnet", "Sub-Net (0-15)", "int"),
             ("universe", "Universe (0-15)", "int"), ("start_channel", "Start channel (1-512)", "int"),
             ("cols", "Pixels across", "int"), ("rows", "Pixels down", "int"),
@@ -282,6 +403,8 @@ class App:
         ttk.Button(form, text="Full canvas", command=lambda: self.set_region((0, 0, 1, 1))).grid(
             row=r + 1, column=1, sticky="w")
         form.columnconfigure(1, weight=1)
+        self.zone_test_btn = ttk.Button(f, text="Test this zone", command=self.toggle_zone_test)
+        self.zone_test_btn.pack(anchor="w", pady=(6, 0))
         self.zone_info = ttk.Label(f, text="", wraplength=330, justify="left", foreground="#555")
         self.zone_info.pack(fill="x", pady=(8, 0))
         ttk.Label(f, text="Layout letters: L lum, R G B W colour, A amber,\nD fixed 255 (dimmer), 0 fixed 0 (strobe etc.)",
@@ -310,6 +433,9 @@ class App:
         ttk.Button(bar, text="Export config…", command=self.export_cfg).pack(side="left")
         ttk.Button(bar, text="Import config…", command=self.import_cfg).pack(side="left", padx=4)
 
+        self.v_startup = tk.BooleanVar(value=self.cfg["start_with_windows"])
+        ttk.Checkbutton(f, text="Start with Windows (minimised, last scene)", variable=self.v_startup,
+                        command=self.toggle_startup).grid(row=n + 5, column=0, columnspan=2, sticky="w", pady=(10, 0))
         up = ttk.LabelFrame(f, text="Updates", padding=6)
         up.grid(row=n + 4, column=0, columnspan=2, sticky="we", pady=(14, 0))
         ttk.Label(up, text=f"Version: {xi_update.version_text()}").pack(anchor="w")
@@ -432,7 +558,207 @@ class App:
         self.refresh_playlist()
         self.refresh_zone_list()
         self.load_zone_form()
+        self.v_master.set(self.cfg["master_level"])
+        self._area_keys = None
+        self.refresh_areas()
+        self.refresh_scenes()
         self.schedule_save()
+
+    # areas and looks
+    def refresh_areas(self):
+        """Rebuild the area dimmers and the zone picker when zones or areas change."""
+        zones = self.cfg["zones"]
+        keys = (tuple(core.area_names(zones)), tuple(z["name"] for z in zones))
+        if keys != self._area_keys:
+            self._area_keys = keys
+            for w in self.area_frame.winfo_children():
+                w.destroy()
+            for a in core.area_names(zones):
+                if not a:
+                    continue
+                row = ttk.Frame(self.area_frame)
+                row.pack(fill="x")
+                ttk.Label(row, text=a[:14], width=12).pack(side="left")
+                v = tk.DoubleVar(value=self.cfg["area_levels"].get(a, 1.0))
+                ttk.Scale(row, from_=0, to=1, variable=v,
+                          command=lambda _=None, a=a, v=v: self.set_area_level(a, v.get())).pack(
+                    side="left", fill="x", expand=True)
+            self.lv["zone"][1].configure(values=[self.zone_pick_name(i, z) for i, z in enumerate(zones)])
+        self.lv["media"][1].configure(values=[os.path.basename(p) for p in self.engine.playlist
+                                              if not p.startswith(core.PATTERN_PREFIX)])
+        self.load_look_form()
+
+    def zone_pick_name(self, i, z):
+        return f"{i + 1}. {z['name']}" + (f"  ({z['area']})" if z["area"] else "")
+
+    def set_area_level(self, area, v):
+        self.cfg["area_levels"][area] = round(float(v), 2)
+        self.schedule_save()
+
+    def load_look_form(self):
+        zones = self.cfg["zones"]
+        if not (0 <= self.sel < len(zones)):
+            return
+        self._area_loading = True
+        try:
+            z = zones[self.sel]
+            lk = z["look"]
+            self.lv["zone"][0].set(self.zone_pick_name(self.sel, z))
+            self.lv["mode"][0].set(core.LOOK_LABELS[lk["mode"]])
+            self.lv["pattern"][0].set(lk["pattern"])
+            self.lv["media"][0].set(lk["media"])
+            for k in ("level", "speed", "scale"):
+                self.lv[k][0].set(lk[k])
+            self.sw1.configure(bg=lk["color"])
+            self.sw2.configure(bg=lk["color2"])
+            white = core.is_white_only(z["layout"])
+            mode = lk["mode"]
+            on = {"pattern": mode == "pattern", "media": mode == "media",
+                  "speed": mode == "pattern", "scale": mode == "pattern", "level": mode != "off"}
+            for k, enabled in on.items():
+                self.lv[k][1].configure(state=("readonly" if k in ("pattern", "media") else "normal") if enabled else "disabled")
+            self.btn_c1.configure(state="normal" if mode in ("solid", "pattern") and not white else "disabled")
+            self.btn_c2.configure(state="normal" if mode == "pattern" and not white else "disabled")
+            self.white_note.configure(text="White-only bulbs: brightness and patterns, no colour." if white else
+                                      ("Follow main picture: this zone shows its region of what's on the Play tab."
+                                       if mode == "follow" else ""))
+        finally:
+            self._area_loading = False
+
+    def on_look_field(self, key):
+        if self._area_loading:
+            return
+        zones = self.cfg["zones"]
+        if key == "zone":
+            names = [self.zone_pick_name(i, z) for i, z in enumerate(zones)]
+            if self.lv["zone"][0].get() in names:
+                self.sel = names.index(self.lv["zone"][0].get())
+                self.refresh_zone_list()
+                self.load_zone_form()
+                self.load_look_form()
+            return
+        if not (0 <= self.sel < len(zones)):
+            return
+        lk = dict(zones[self.sel]["look"])
+        if key == "mode":
+            labels = {v: k for k, v in core.LOOK_LABELS.items()}
+            lk["mode"] = labels.get(self.lv["mode"][0].get(), "follow")
+        elif key in ("pattern", "media"):
+            lk[key] = self.lv[key][0].get()
+        else:
+            lk[key] = round(float(self.lv[key][0].get()), 2)
+        self.change_look(self.sel, lk)
+        if key in ("mode", "pattern", "media"):
+            self.load_look_form()
+
+    def change_look(self, i, look):
+        """A look change made on this PC."""
+        self.engine.set_look(i, look)
+        self.schedule_save()
+        self.refresh_scenes()
+
+    def pick_color(self, key):
+        if not (0 <= self.sel < len(self.cfg["zones"])):
+            return
+        lk = dict(self.cfg["zones"][self.sel]["look"])
+        got = colorchooser.askcolor(color=lk[key], title="Pick a colour")
+        if got and got[1]:
+            lk[key] = got[1]
+            self.change_look(self.sel, lk)
+            self.load_look_form()
+
+    # scenes
+    def scene_changed(self):
+        """True when what's showing differs from the scene that was last played."""
+        sc = self.engine.scene(self.cfg["current_scene"])
+        if not sc:
+            return False
+        return any(z["id"] in sc["looks"] and sc["looks"][z["id"]] != z["look"] for z in self.cfg["zones"])
+
+    def refresh_scenes(self):
+        if not hasattr(self, "scene_list"):
+            return
+        keep = self.scene_list.curselection()
+        self.scene_list.delete(0, "end")
+        changed = self.scene_changed()
+        for sc in self.cfg["scenes"]:
+            on = sc["id"] == self.cfg["current_scene"]
+            tag = ("  (changed)" if changed else "") if on else ""
+            self.scene_list.insert("end", f"{'▶' if on else '  '} {sc['name']}{tag}")
+        if keep and keep[0] < len(self.cfg["scenes"]):
+            self.scene_list.selection_set(keep[0])
+        self.load_scene_form()
+
+    def selected_scene(self):
+        s = self.scene_list.curselection()
+        return self.cfg["scenes"][s[0]] if s and s[0] < len(self.cfg["scenes"]) else None
+
+    def load_scene_form(self):
+        sc = self.selected_scene()
+        self._scene_loading = True
+        self.v_fade.set(f"{sc['fade']:g}" if sc else "")
+        self.v_renter.set(sc["renter_ok"] if sc else False)
+        self._scene_loading = False
+
+    def on_scene_field(self):
+        sc = self.selected_scene()
+        if self._scene_loading or not sc:
+            return
+        try:
+            sc["fade"] = core.clamp(float(self.v_fade.get()), 0, core.MAX_FADE)
+        except ValueError:
+            pass
+        sc["renter_ok"] = bool(self.v_renter.get())
+        self.schedule_save()
+
+    def scene_play(self):
+        sc = self.selected_scene()
+        if sc:
+            self.engine.apply_scene(sc["id"])
+            self.after_scene_change()
+
+    def after_scene_change(self):
+        self.schedule_save()
+        self.refresh_scenes()
+        self.load_look_form()
+
+    def scene_new(self):
+        name = simpledialog.askstring(APP, "Name for the new scene:", parent=self.root)
+        if name and name.strip():
+            self.engine.capture_scene(name.strip())
+            self.after_scene_change()
+            self.scene_list.selection_clear(0, "end")
+            self.scene_list.selection_set(len(self.cfg["scenes"]) - 1)
+
+    def scene_update(self):
+        sc = self.selected_scene()
+        if sc and messagebox.askyesno(APP, f"Replace '{sc['name']}' with what's showing now?"):
+            self.engine.capture_scene(sc["name"], sc["fade"], sc["id"])
+            self.after_scene_change()
+
+    def scene_rename(self):
+        sc = self.selected_scene()
+        if sc:
+            name = simpledialog.askstring(APP, "New name:", initialvalue=sc["name"], parent=self.root)
+            if name and name.strip():
+                sc["name"] = name.strip()[:60]
+                self.after_scene_change()
+
+    def scene_delete(self):
+        sc = self.selected_scene()
+        if sc and messagebox.askyesno(APP, f"Delete scene '{sc['name']}'?"):
+            self.cfg["scenes"].remove(sc)
+            if self.cfg["current_scene"] == sc["id"]:
+                self.cfg["current_scene"] = ""
+            self.after_scene_change()
+
+    def toggle_zone_test(self):
+        self.engine.test_zone = None if self.engine.test_zone == self.sel else self.sel
+        self.engine.test_t = 0.0
+
+    def toggle_startup(self):
+        self.set_global("start_with_windows", self.v_startup.get())
+        apply_startup(self.cfg["start_with_windows"])
 
     # zones
     def zone_label_text(self, i, z):
@@ -453,6 +779,7 @@ class App:
         if s:
             self.sel = s[0]
             self.load_zone_form()
+            self.load_look_form()
 
     def load_zone_form(self):
         self._loading_form = True
@@ -497,6 +824,7 @@ class App:
         self.zone_list.insert(self.sel, self.zone_label_text(self.sel, self.cfg["zones"][self.sel]))
         self.zone_list.selection_set(self.sel)
         self.update_zone_info()
+        self.refresh_areas()
         self.schedule_save()
 
     def update_zone_info(self):
@@ -516,6 +844,7 @@ class App:
         self.sel = i
         self.refresh_zone_list()
         self.load_zone_form()
+        self.refresh_areas()
         self.schedule_save()
 
     def zone_add(self):
@@ -525,7 +854,7 @@ class App:
     def zone_dup(self):
         if 0 <= self.sel < len(self.cfg["zones"]):
             src = self.cfg["zones"][self.sel]
-            z = dict(src, name=src["name"] + " copy", enabled=False, region=list(src["region"]))
+            z = dict(src, name=src["name"] + " copy", enabled=False, region=list(src["region"]), id=core.new_id())
             self.cfg["zones"].insert(self.sel + 1, z)
             self._select_new(self.sel + 1)
 
@@ -627,7 +956,7 @@ class App:
         else:
             view = cv2.resize(eng.preview_canvas(), (pw, ph), interpolation=cv2.INTER_AREA)
         for i, z in enumerate(cfg["zones"]):
-            if not z["enabled"] and i != self.sel:
+            if (not z["enabled"] or z["look"]["mode"] != "follow") and i != self.sel:
                 continue
             x, y, w, h = z["region"]
             col = ZONE_COLORS[i % len(ZONE_COLORS)]
@@ -660,11 +989,27 @@ class App:
         live = sum(1 for z in cfg["zones"] if z["enabled"])
         net_err = ("   NET ERROR: " + "; ".join(f"{k} {v}" for k, v in eng.net.errors.items())) if eng.net.errors else ""
         self.fps_label.configure(text=f"actual {self.actual_fps:.0f}")
+        boxes = [(ip, eng.nodes.status(ip)) for ip in eng.zone_ips()]
+        quiet = [ip for ip, st in boxes if st == "not answering"]
+        if not eng.nodes.ok:
+            box_txt = "box health off (port 6454 busy)"
+        elif quiet:
+            box_txt = "NOT ANSWERING: " + ", ".join(quiet)
+        elif any(st == "unknown" for _, st in boxes):
+            box_txt = "checking Art-Net boxes…"
+        else:
+            box_txt = f"{sum(1 for _, st in boxes if st == 'answering')}/{len(boxes)} boxes answering"
+        scene = eng.scene(cfg["current_scene"])
+        scene_txt = f"   scene: {scene['name']}{' (changed)' if self.scene_changed() else ''}" if scene else ""
+        if eng.test_zone is not None:
+            flags.append(f"TESTING ZONE {eng.test_zone + 1}")
+        self.zone_test_btn.configure(text="Stop testing" if eng.test_zone == self.sel else "Test this zone")
         self.status.configure(text=(
-            f"▶ {eng.current_name()}   {' '.join(flags)}\n"
+            f"▶ {eng.current_name()}{scene_txt}   {' '.join(flags)}\n"
             f"{live} zone(s) live · {eng.packets_last_frame} universes/frame · "
             f"{self.actual_fps:.0f}/{cfg['fps']} fps · "
-            f"bri {cfg['brightness']:.2f} · contrast {cfg['contrast']:.2f}{' · grayscale' if cfg['grayscale'] else ''}{net_err}"))
+            f"bri {cfg['brightness']:.2f} · contrast {cfg['contrast']:.2f}{' · grayscale' if cfg['grayscale'] else ''}\n"
+            f"{box_txt}{net_err}"))
 
     # ------------------------------------------------------------ updates ---
     def update_tick(self):
@@ -793,6 +1138,8 @@ def selftest():
         eng.tick(0.05)
     assert eng.packets_last_frame == 12, eng.packets_last_frame
     assert int(eng.zone_grids[0].max()) > 0, "no pixel data"
+    eng.nodes.close()
+    core.core_selftest()
     tk.Tcl()  # Tcl/Tk runtime bundled
     assert xi_update.version_text()
     print("selftest ok")

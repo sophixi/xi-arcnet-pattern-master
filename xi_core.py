@@ -18,6 +18,7 @@ import socket
 import struct
 import sys
 import time
+import uuid
 
 import cv2
 import numpy as np
@@ -40,6 +41,22 @@ FIT_MODES = ["crop", "stretch"]
 #   A = amber (approximated from R/G)
 LAYOUT_CHARS = set("LRGBWDA0")
 
+# What a zone shows. "follow" samples its region of the main picture (the original behaviour).
+LOOK_MODES = ["follow", "solid", "pattern", "media", "off"]
+LOOK_LABELS = {"follow": "Follow main picture", "solid": "Solid colour", "pattern": "Pattern",
+               "media": "Media file", "off": "Off"}
+MAX_FADE = 10.0
+DEFAULT_LOOK = {
+    "mode": "follow",
+    "color": "#ffffff",          # solid colour, or the bright end of a pattern
+    "color2": "#000000",         # the dark end of a pattern (black = pattern fades to off)
+    "level": 1.0,                # 0-1 brightness of this look
+    "pattern": "Noise",
+    "speed": 1.0,
+    "scale": 1.0,
+    "media": "",                 # file name inside the media folder
+}
+
 DEFAULT_ZONE = {
     "name": "New zone",
     "enabled": True,
@@ -57,6 +74,9 @@ DEFAULT_ZONE = {
     "flip_y": False,
     "brightness": 1.0,           # zone trim, multiplied by master
     "region": [0.0, 0.0, 1.0, 1.0],  # x, y, w, h on the canvas (0-1)
+    "id": "",                    # fixed id so scenes survive renames (made on first load)
+    "area": "",                  # e.g. "Bar": groups zones on the Areas tab and in XI Booking
+    "look": DEFAULT_LOOK,
 }
 
 DEFAULT_CONFIG = {
@@ -81,6 +101,11 @@ DEFAULT_CONFIG = {
     "auto_update": True,         # exe builds: check GitHub daily and install new releases
     "update_hour": 8,            # local hour of the daily check
     "last_update_check": "",     # YYYY-MM-DD of the last successful daily check
+    "master_level": 1.0,         # output dimmer on every zone (after the look)
+    "area_levels": {},           # area name -> 0-1 dimmer
+    "scenes": [],                # [{id, name, fade, looks: {zone id: look}, renter_ok}]
+    "current_scene": "",
+    "start_with_windows": True,  # exe on Windows: start at login, minimised
     "zones": [
         dict(DEFAULT_ZONE, name="Main Array", ip="2.0.0.200", net=0, subnet=3, universe=0,
              start_channel=1, cols=35, rows=12, layout="L", row_per_universe=True),
@@ -94,6 +119,75 @@ DEFAULT_CONFIG = {
 # ---------------------------------------------------------------- config ----
 def clamp(v, lo, hi):
     return max(lo, min(hi, v))
+
+
+def new_id():
+    return uuid.uuid4().hex[:12]
+
+
+def normalize_color(c, default="#ffffff"):
+    c = str(c or "").strip().lower()
+    if len(c) == 7 and c[0] == "#":
+        try:
+            int(c[1:], 16)
+            return c
+        except ValueError:
+            pass
+    return default
+
+
+def hex_to_bgr(c):
+    c = normalize_color(c)
+    return (int(c[5:7], 16), int(c[3:5], 16), int(c[1:3], 16))
+
+
+def normalize_look(look):
+    out = dict(DEFAULT_LOOK)
+    if isinstance(look, dict):
+        out.update({k: v for k, v in look.items() if k in DEFAULT_LOOK})
+    if out["mode"] not in LOOK_MODES:
+        out["mode"] = "follow"
+    out["color"] = normalize_color(out["color"], "#ffffff")
+    out["color2"] = normalize_color(out["color2"], "#000000")
+    try:
+        out["level"] = clamp(float(out["level"]), 0.0, 1.0)
+        out["speed"] = clamp(float(out["speed"]), 0.0, 4.0)
+        out["scale"] = clamp(float(out["scale"]), 0.25, 4.0)
+    except (TypeError, ValueError):
+        out["level"], out["speed"], out["scale"] = 1.0, 1.0, 1.0
+    if out["pattern"] not in xi_patterns.PATTERNS:
+        out["pattern"] = "Noise"
+    out["media"] = os.path.basename(str(out["media"] or ""))
+    return out
+
+
+def normalize_scene(sc):
+    sc = sc if isinstance(sc, dict) else {}
+    looks = sc.get("looks") if isinstance(sc.get("looks"), dict) else {}
+    try:
+        fade = clamp(float(sc.get("fade", 2.0)), 0.0, MAX_FADE)
+    except (TypeError, ValueError):
+        fade = 2.0
+    return {
+        "id": str(sc.get("id") or new_id()),
+        "name": str(sc.get("name") or "Scene")[:60],
+        "fade": fade,
+        "looks": {str(k): normalize_look(v) for k, v in looks.items()},
+        "renter_ok": bool(sc.get("renter_ok", False)),
+    }
+
+
+def is_white_only(layout):
+    return not any(ch in layout for ch in "RGBWA")
+
+
+def area_names(zones):
+    """Areas in zone order, each once ("" = zones with no area)."""
+    seen = []
+    for z in zones:
+        if z["area"] not in seen:
+            seen.append(z["area"])
+    return seen
 
 
 def normalize_zone(z):
@@ -118,6 +212,9 @@ def normalize_zone(z):
         out[k] = bool(out[k])
     out["ip"] = str(out["ip"]).strip()
     out["name"] = str(out["name"])
+    out["id"] = str(out["id"] or "").strip() or new_id()
+    out["area"] = str(out["area"] or "").strip()[:40]
+    out["look"] = normalize_look(out["look"])
     return out
 
 
@@ -167,6 +264,17 @@ def normalize_config(c):
     out["pattern_scale"] = clamp(float(out["pattern_scale"]), 0.25, 4.0)
     out["canvas_w"] = clamp(int(out["canvas_w"]), 16, 4096)
     out["canvas_h"] = clamp(int(out["canvas_h"]), 16, 4096)
+    out["master_level"] = clamp(float(out["master_level"]), 0.0, 1.0)
+    lv = out["area_levels"] if isinstance(out["area_levels"], dict) else {}
+    out["area_levels"] = {str(k): clamp(float(v), 0.0, 1.0) for k, v in lv.items()}
+    out["scenes"] = [normalize_scene(sc) for sc in (out["scenes"] if isinstance(out["scenes"], list) else [])]
+    out["current_scene"] = str(out["current_scene"] or "")
+    out["start_with_windows"] = bool(out["start_with_windows"])
+    seen = set()
+    for z in out["zones"]:  # duplicated ids (copied zones) get a new one
+        if z["id"] in seen:
+            z["id"] = new_id()
+        seen.add(z["id"])
     return out
 
 
@@ -236,6 +344,87 @@ class ArtNetSender:
 
     def end_frame(self):
         self.seq = self.seq % 255 + 1
+
+
+ARTNET_PORT = 6454
+POLL_EVERY = 10.0       # seconds between Art-Net polls
+ANSWER_FRESH = 25.0     # a box that answered within this many seconds counts as answering
+
+
+def artpoll_packet():
+    return b"Art-Net\x00" + struct.pack("<H", 0x2000) + bytes([0, 14, 0, 0])
+
+
+def parse_artpoll_reply(pkt):
+    """(ip, short name) from an ArtPollReply, or None."""
+    if len(pkt) < 44 or not pkt.startswith(b"Art-Net\x00") or struct.unpack("<H", pkt[8:10])[0] != 0x2100:
+        return None
+    ip = ".".join(str(b) for b in pkt[10:14])
+    name = pkt[26:44].split(b"\x00")[0].decode("ascii", "replace").strip()
+    return ip, name
+
+
+class NodeWatcher:
+    """Asks each Art-Net box "are you there?" (ArtPoll) and records which ones answer.
+
+    Replies come back to port 6454, so this binds it (shared, so another Art-Net program
+    on the same PC still works). If it can't, box health shows as unknown; output is unaffected."""
+
+    def __init__(self, port=ARTNET_PORT):
+        self.port = port
+        self.ok = False
+        self.seen = {}        # ip -> (monotonic time, name)
+        self.asked = {}       # ip -> first poll time with no answer since
+        self.last_poll = -1e9
+        try:
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            self.sock.bind(("", port))
+            self.port = self.sock.getsockname()[1]  # port 0 (tests) = whichever was free
+            self.sock.setblocking(False)
+            self.ok = True
+        except OSError as e:
+            print(f"box health off: can't listen on {port}: {e}", file=sys.stderr)
+
+    def tick(self, ips, now=None):
+        if not self.ok:
+            return
+        now = time.monotonic() if now is None else now
+        for _ in range(64):
+            try:
+                pkt, addr = self.sock.recvfrom(1024)
+            except (BlockingIOError, OSError):
+                break
+            got = parse_artpoll_reply(pkt)
+            if got:
+                ip = got[0] if got[0] in ips else addr[0]
+                self.seen[ip] = (now, got[1])
+                self.asked.pop(ip, None)
+        if now - self.last_poll >= POLL_EVERY:
+            self.last_poll = now
+            for ip in ips:
+                try:
+                    self.sock.sendto(artpoll_packet(), (ip, self.port))
+                    self.asked.setdefault(ip, now)
+                except OSError:
+                    pass
+
+    def status(self, ip, now=None):
+        """"answering", "not answering" or "unknown"."""
+        if not self.ok:
+            return "unknown"
+        now = time.monotonic() if now is None else now
+        t = self.seen.get(ip)
+        if t and now - t[0] <= ANSWER_FRESH:
+            return "answering"
+        if ip in self.asked and now - self.asked[ip] >= ANSWER_FRESH - POLL_EVERY:
+            return "not answering"
+        return "unknown"
+
+    def close(self):
+        if self.ok:
+            self.sock.close()
 
 
 # ---------------------------------------------------------------- sources ----
@@ -586,6 +775,10 @@ class Engine:
         self._look_key = None
         self.adjusted = self.canvas
         self._lut = None
+        self.test_zone = None     # index: "Test this zone" lights only that zone with the test grid
+        self.zone_src = {}        # (zone id, slot) -> (key, pattern or media source)
+        self.fades = {}           # zone id -> {"from": look, "t": seconds done, "dur": seconds}
+        self.nodes = NodeWatcher()
         self.rescan()
         if cfg.get("last_played") in self.playlist:
             self.load(self.playlist.index(cfg["last_played"]))
@@ -632,6 +825,126 @@ class Engine:
             return display_name(self.source.path)
         return self.error or "no media"
 
+    # zone looks
+    def _zone_source(self, zid, slot, key, make):
+        cur = self.zone_src.get((zid, slot))
+        if cur and cur[0] == key:
+            return cur[1]
+        if cur and hasattr(cur[1], "close"):
+            cur[1].close()
+        src = make()
+        self.zone_src[(zid, slot)] = (key, src)
+        return src
+
+    def render_look(self, z, look, slot, dt):
+        """rows x cols x 3 BGR for one look of one zone (before trims and dimmers)."""
+        rows, cols = z["rows"], z["cols"]
+        mode = look["mode"]
+        color_zone = not is_white_only(z["layout"])
+        if mode == "follow":
+            grid = sample_zone(self.adjusted, z)
+            if self.cfg["tint"] > 0 and color_zone:
+                grid = colorize(grid, self.cfg["hue"], self.cfg["tint"])
+        elif mode == "off":
+            return np.zeros((rows, cols, 3), np.uint8)
+        elif mode == "solid":
+            c = hex_to_bgr(look["color"]) if color_zone else (255, 255, 255)
+            grid = np.empty((rows, cols, 3), np.uint8)
+            grid[:] = c
+        elif mode == "pattern":
+            p = self._zone_source(z["id"], slot, ("pattern", look["pattern"]),
+                                  lambda: xi_patterns.PATTERNS[look["pattern"]]())
+            p.step(dt, look["speed"])
+            if p.grid:
+                v = p.render(rows, cols, look["scale"])
+            else:
+                v = p.render(max(4, rows * 4), max(4, cols * 4), look["scale"])
+                v = cv2.resize(np.ascontiguousarray(v, np.float32), (cols, rows), interpolation=cv2.INTER_AREA)
+            v = np.clip(np.asarray(v, np.float32).reshape(rows, cols), 0, 1)[..., None]
+            hi = np.array(hex_to_bgr(look["color"]) if color_zone else (255, 255, 255), np.float32)
+            lo = np.array(hex_to_bgr(look["color2"]) if color_zone else (0, 0, 0), np.float32)
+            grid = np.clip(lo + (hi - lo) * v + 0.5, 0, 255).astype(np.uint8)
+        else:  # media
+            path = os.path.join(self.media_dir(), look["media"]) if look["media"] else ""
+            try:
+                src = self._zone_source(z["id"], slot, ("media", path), lambda: open_source(path))
+                w, h = max(16, cols * 4), max(16, rows * 4)
+                frame = src.render(dt, dict(self.cfg, canvas_w=w, canvas_h=h))
+                grid = cv2.resize(frame, (cols, rows), interpolation=cv2.INTER_AREA)
+            except Exception as e:  # missing file etc: dark, show keeps running
+                self.error = f"{z['name']}: {e}"
+                return np.zeros((rows, cols, 3), np.uint8)
+        if look["level"] < 1.0:
+            grid = (grid.astype(np.float32) * look["level"]).astype(np.uint8)
+        return grid
+
+    def set_look(self, zone_index, look, fade=0.0):
+        """Change one zone's look, fading from the old one over `fade` seconds."""
+        z = self.cfg["zones"][zone_index]
+        new = normalize_look(look)
+        if new == z["look"]:
+            return
+        if fade > 0:
+            old_key = self.zone_src.pop((z["id"], "cur"), None)
+            if old_key:
+                self.zone_src[(z["id"], "old")] = old_key
+            self.fades[z["id"]] = {"from": z["look"], "t": 0.0, "dur": float(fade)}
+        else:
+            self.fades.pop(z["id"], None)
+        z["look"] = new
+
+    def scene(self, scene_id):
+        return next((sc for sc in self.cfg["scenes"] if sc["id"] == scene_id), None)
+
+    def apply_scene(self, scene_id, fade=None):
+        """Play a scene: zones it names take its looks; the rest keep theirs."""
+        sc = self.scene(scene_id)
+        if not sc:
+            return False
+        f = sc["fade"] if fade is None else fade
+        for i, z in enumerate(self.cfg["zones"]):
+            if z["id"] in sc["looks"]:
+                self.set_look(i, sc["looks"][z["id"]], f)
+        self.cfg["current_scene"] = sc["id"]
+        return True
+
+    def capture_scene(self, name, fade=2.0, scene_id=None):
+        """Save every zone's current look as a scene (replaces scene_id if given)."""
+        sc = normalize_scene({"id": scene_id or new_id(), "name": name, "fade": fade,
+                              "looks": {z["id"]: z["look"] for z in self.cfg["zones"]}})
+        old = self.scene(sc["id"])
+        if old:
+            sc["renter_ok"] = old["renter_ok"]
+            self.cfg["scenes"][self.cfg["scenes"].index(old)] = sc
+        else:
+            self.cfg["scenes"].append(sc)
+        self.cfg["current_scene"] = sc["id"]
+        return sc
+
+    def zone_output(self, i, z, dt):
+        """The zone's grid after its look, any fade, trim and dimmers."""
+        zid = z["id"]
+        fd = self.fades.get(zid)
+        grid = self.render_look(z, z["look"], "cur", dt)
+        if fd:
+            fd["t"] += dt
+            k = min(1.0, fd["t"] / fd["dur"]) if fd["dur"] > 0 else 1.0
+            if k >= 1.0:
+                self.fades.pop(zid, None)
+                old = self.zone_src.pop((zid, "old"), None)
+                if old and hasattr(old[1], "close"):
+                    old[1].close()
+            else:
+                prev = self.render_look(z, fd["from"], "old", dt).astype(np.float32)
+                grid = (prev + (grid.astype(np.float32) - prev) * k + 0.5).astype(np.uint8)
+        level = z["brightness"] * self.cfg["master_level"] * self.cfg["area_levels"].get(z["area"], 1.0)
+        if level < 1.0:
+            grid = (grid.astype(np.float32) * level).astype(np.uint8)
+        return grid
+
+    def zone_ips(self):
+        return sorted({z["ip"] for z in self.cfg["zones"] if z["enabled"] and not zone_problems(z)})
+
     # frame
     def lut(self):
         key = self.cfg["gamma"]
@@ -652,9 +965,9 @@ class Engine:
         self.net.rebind(cfg["bind_ip"])
         H, W = cfg["canvas_h"], cfg["canvas_w"]
         if not self.paused:
-            if self.test_mode:
+            if self.test_mode or self.test_zone is not None:
                 self.test_t += dt
-            elif self.source:
+            if not self.test_mode and self.source:
                 try:
                     frame = self.source.render(dt, cfg)
                     if cfg["grayscale"]:
@@ -673,14 +986,11 @@ class Engine:
             if not z["enabled"]:
                 self.zone_grids.append(None)
                 continue
-            if self.test_mode:
+            i = len(self.zone_grids)
+            if self.test_mode or self.test_zone == i:
                 grid, self.test_label = test_grid(z["rows"], z["cols"], self.test_t)
             else:
-                grid = sample_zone(self.adjusted, z)
-            if cfg["tint"] > 0 and is_color_layout(z["layout"]) and not self.test_mode:
-                grid = colorize(grid, cfg["hue"], cfg["tint"])
-            if z["brightness"] < 1.0:
-                grid = (grid.astype(np.float32) * z["brightness"]).astype(np.uint8)
+                grid = self.zone_output(i, z, 0.0 if self.paused else dt)
             if self.blackout:
                 grid = np.zeros_like(grid)
             self.zone_grids.append(grid)
@@ -709,6 +1019,7 @@ class Engine:
             self.net.send(ip, addr, bytes(buf[:used]))
         self.net.end_frame()
         self.packets_last_frame = len(buffers)
+        self.nodes.tick(self.zone_ips())
 
     def preview_canvas(self):
         """Canvas as shown in the source preview (tinted when colour is in use)."""
@@ -722,6 +1033,100 @@ class Engine:
             self.tick(0)
             time.sleep(0.02)
         self.blackout = bo
+
+
+# ---------------------------------------------------------------- self-test -
+def core_selftest():
+    """Checks zone looks, scenes, fades, dimmers and box health. Run by --selftest in CI."""
+    import tempfile
+    d = tempfile.mkdtemp()
+    old = {"zones": [dict(DEFAULT_ZONE, name="Main Array", ip="127.0.0.1", net=0, subnet=3, cols=35, rows=12,
+                          layout="L", row_per_universe=True)]}
+    for k in ("id", "area", "look"):
+        old["zones"][0].pop(k)
+    cfg = normalize_config(dict(old, media_folder=d))
+    z0 = cfg["zones"][0]
+    assert z0["look"]["mode"] == "follow" and len(z0["id"]) == 12, "old configs keep today's behaviour"
+    assert normalize_config(cfg)["zones"][0]["id"] == z0["id"], "zone ids are kept"
+    eng = Engine(cfg, d)
+    eng.nodes.close()
+    eng.load(eng.playlist.index(PATTERN_PREFIX + "Plasma"))
+    eng.tick(0.05)
+    want = sample_zone(eng.adjusted, z0)
+    assert np.array_equal(eng.zone_grids[0], want), "follow = the main picture, unchanged"
+
+    def zone(**kw):
+        return normalize_zone(dict(DEFAULT_ZONE, ip="127.0.0.1", **kw))
+    cfg["zones"] += [zone(name="Bar", area="Bar", cols=6, layout="DRGB", subnet=0),
+                     zone(name="Hall", area="Hall", cols=4, layout="RGBW", universe=1),
+                     zone(name="White", area="Hall", cols=3, layout="L", universe=2)]
+    eng.set_look(1, {"mode": "solid", "color": "#ff0000"})
+    eng.set_look(3, {"mode": "solid", "color": "#ff0000", "level": 0.5})
+    eng.tick(0.05)
+    assert tuple(eng.zone_grids[1][0, 0]) == (0, 0, 255), "solid red (BGR)"
+    enc = encode_pixels(eng.zone_grids[1], "DRGB", eng.lut())
+    assert list(enc[0, 0]) == [255, 255, 0, 0], list(enc[0, 0])
+    assert tuple(eng.zone_grids[3][0, 0]) == (127, 127, 127), "white-only zones ignore colour, keep level"
+    eng.set_look(1, {"mode": "off"})
+    eng.tick(0.05)
+    assert int(eng.zone_grids[1].max()) == 0
+    for name in xi_patterns.PATTERNS:  # every pattern draws on small fixtures
+        for i in (1, 2, 3):
+            eng.set_look(i, {"mode": "pattern", "pattern": name, "color": "#00ff00"})
+        for _ in range(3):
+            eng.tick(0.05)
+        assert eng.zone_grids[1].shape == (1, 6, 3) and eng.zone_grids[1][..., 0].max() == 0, name
+    eng.set_look(1, {"mode": "media", "media": "missing.mp4"})
+    eng.tick(0.05)
+    assert int(eng.zone_grids[1].max()) == 0, "a missing file goes dark, the show keeps running"
+
+    # scenes and fades
+    eng.set_look(1, {"mode": "solid", "color": "#000000"})
+    sc = normalize_scene({"name": "Red", "fade": 1.0, "looks": {cfg["zones"][1]["id"]: {"mode": "solid", "color": "#ff0000"}}})
+    cfg["scenes"].append(sc)
+    assert eng.apply_scene(sc["id"]) and cfg["current_scene"] == sc["id"]
+    eng.tick(0.5)
+    mid = int(eng.zone_grids[1][0, 0, 2])
+    assert 100 < mid < 155, f"half way through a 1 s fade: {mid}"
+    eng.tick(0.6)
+    assert int(eng.zone_grids[1][0, 0, 2]) == 255 and not eng.fades
+    assert cfg["zones"][2]["look"]["mode"] == "pattern", "zones a scene doesn't name keep their look"
+    snap = eng.capture_scene("Now")
+    assert snap["looks"][cfg["zones"][1]["id"]]["color"] == "#ff0000"
+
+    # dimmers and the per-zone test
+    cfg["master_level"] = 0.5
+    cfg["area_levels"]["Bar"] = 0.5
+    eng.tick(0.05)
+    assert int(eng.zone_grids[1][0, 0, 2]) == 63, int(eng.zone_grids[1][0, 0, 2])
+    cfg["master_level"], cfg["area_levels"] = 1.0, {}
+    eng.test_zone = 1
+    eng.tick(0.05)
+    assert int(eng.zone_grids[1][0, 0, 2]) == 255 and eng.test_label
+    eng.test_zone = None
+    eng.blackout = True
+    eng.tick(0.05)
+    assert all(g is None or int(g.max()) == 0 for g in eng.zone_grids)
+    eng.blackout = False
+
+    # box health
+    w = NodeWatcher(port=0)
+    assert w.ok
+    reply = (b"Art-Net\x00" + struct.pack("<H", 0x2100) + bytes([127, 0, 0, 1]) + bytes(12) +
+             b"BAR BOX".ljust(18, b"\x00") + bytes(200))
+    assert parse_artpoll_reply(reply) == ("127.0.0.1", "BAR BOX")
+    w.tick(["127.0.0.1"], now=100.0)
+    assert w.status("127.0.0.1", now=100.0) == "unknown"
+    assert w.status("127.0.0.1", now=120.0) == "not answering"
+    tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    tx.sendto(reply, ("127.0.0.1", w.sock.getsockname()[1]))
+    tx.close()
+    time.sleep(0.05)
+    w.tick(["127.0.0.1"], now=121.0)
+    assert w.status("127.0.0.1", now=121.0) == "answering"
+    assert w.status("127.0.0.1", now=150.0) == "not answering"
+    w.close()
+    print("core selftest ok")
 
 
 # ---------------------------------------------------------------- headless --
