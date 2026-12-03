@@ -106,6 +106,11 @@ DEFAULT_CONFIG = {
     "scenes": [],                # [{id, name, fade, looks: {zone id: look}, renter_ok}]
     "current_scene": "",
     "start_with_windows": True,  # exe on Windows: start at login, minimised
+    "booking_url": "https://app.factoryxi.club",  # XI Booking, for Lighting → Live on staff phones
+    "booking_token": "",         # this PC's key after pairing (blank = not connected)
+    "link_cache": {},            # the last state XI Booking sent, so a restart offline comes back the same
+    "link_claim": 0,             # the last "Take back control" seen
+    "scenes_sent": False,        # local scenes offered to XI Booking once after pairing
     "zones": [
         dict(DEFAULT_ZONE, name="Main Array", ip="2.0.0.200", net=0, subnet=3, universe=0,
              start_channel=1, cols=35, rows=12, layout="L", row_per_universe=True),
@@ -270,6 +275,11 @@ def normalize_config(c):
     out["scenes"] = [normalize_scene(sc) for sc in (out["scenes"] if isinstance(out["scenes"], list) else [])]
     out["current_scene"] = str(out["current_scene"] or "")
     out["start_with_windows"] = bool(out["start_with_windows"])
+    out["booking_url"] = str(out["booking_url"] or "").strip().rstrip("/")
+    out["booking_token"] = str(out["booking_token"] or "").strip()
+    out["link_cache"] = out["link_cache"] if isinstance(out["link_cache"], dict) else {}
+    out["link_claim"] = int(out["link_claim"] or 0)
+    out["scenes_sent"] = bool(out["scenes_sent"])
     seen = set()
     for z in out["zones"]:  # duplicated ids (copied zones) get a new one
         if z["id"] in seen:

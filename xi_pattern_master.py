@@ -22,6 +22,7 @@ import cv2
 import numpy as np
 
 import xi_core as core
+import xi_link
 import xi_update
 
 APP = "XI Pattern Master"
@@ -80,6 +81,8 @@ class App:
             core.save_config(self.cfg, CONFIG_PATH)
         os.makedirs(self.media_dir(), exist_ok=True)
         self.engine = core.Engine(self.cfg, HERE)
+        self.link = xi_link.Link(self.cfg, self.engine, app_version=xi_update.BUILD_SHA[:12])
+        self.link.on_change = self.on_link_change
         self.sel = 0 if self.cfg["zones"] else -1
         self._loading_form = False
         self._save_pending = None
@@ -107,6 +110,7 @@ class App:
         self._upd_busy = False
         self._upd_retry_at = 0.0
         root.after(5000, self.update_tick)
+        root.after(250, self.link_tick)
         root.bind_all("<KeyPress>", self.on_key)
         root.protocol("WM_DELETE_WINDOW", self.quit)
         self.loop()
@@ -184,13 +188,17 @@ class App:
         f = ttk.Frame(nb, padding=8)
         nb.add(f, text="Areas")
         self._area_loading = False
+        self.local_bar = ttk.Frame(f)
+        self.local_label = ttk.Label(self.local_bar, text="", foreground="#a15c00", wraplength=330, justify="left")
+        self.local_label.pack(anchor="w")
+        ttk.Button(self.local_bar, text="Back to remote (follow XI Booking)", command=self.back_to_remote).pack(anchor="w", pady=(2, 8))
         ttk.Label(f, text="DIMMERS", foreground="#777").pack(anchor="w")
         row = ttk.Frame(f)
         row.pack(fill="x")
         ttk.Label(row, text="Master", width=12).pack(side="left")
         self.v_master = tk.DoubleVar(value=self.cfg["master_level"])
         ttk.Scale(row, from_=0, to=1, variable=self.v_master,
-                  command=lambda _=None: self.set_global("master_level", round(self.v_master.get(), 2))).pack(
+                  command=lambda _=None: self.set_master(self.v_master.get())).pack(
             side="left", fill="x", expand=True)
         self.area_frame = ttk.Frame(f)
         self.area_frame.pack(fill="x")
@@ -250,12 +258,16 @@ class App:
         bar = ttk.Frame(f)
         bar.pack(fill="x", pady=4)
         ttk.Button(bar, text="Play", command=self.scene_play).pack(side="left", expand=True, fill="x")
-        ttk.Button(bar, text="Save as new…", command=self.scene_new).pack(side="left", expand=True, fill="x")
-        ttk.Button(bar, text="Update", command=self.scene_update).pack(side="left", expand=True, fill="x")
+        self.scene_edit_btns = [ttk.Button(bar, text="Save as new…", command=self.scene_new),
+                                ttk.Button(bar, text="Update", command=self.scene_update)]
         bar2 = ttk.Frame(f)
         bar2.pack(fill="x")
-        ttk.Button(bar2, text="Rename…", command=self.scene_rename).pack(side="left", expand=True, fill="x")
-        ttk.Button(bar2, text="Delete", command=self.scene_delete).pack(side="left", expand=True, fill="x")
+        self.scene_edit_btns += [ttk.Button(bar2, text="Rename…", command=self.scene_rename),
+                                 ttk.Button(bar2, text="Delete", command=self.scene_delete)]
+        for b in self.scene_edit_btns:
+            b.pack(side="left", expand=True, fill="x")
+        self.scene_note = ttk.Label(f, text="", foreground="#777", wraplength=330, justify="left")
+        self.scene_note.pack(anchor="w", pady=(4, 0))
         form = ttk.Frame(f)
         form.pack(fill="x", pady=(10, 0))
         ttk.Label(form, text="Fade in (seconds)").grid(row=0, column=0, sticky="w")
@@ -436,8 +448,25 @@ class App:
         self.v_startup = tk.BooleanVar(value=self.cfg["start_with_windows"])
         ttk.Checkbutton(f, text="Start with Windows (minimised, last scene)", variable=self.v_startup,
                         command=self.toggle_startup).grid(row=n + 5, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        lk = ttk.LabelFrame(f, text="XI Booking (Lighting on staff phones)", padding=6)
+        lk.grid(row=n + 6, column=0, columnspan=2, sticky="we", pady=(14, 0))
+        urow = ttk.Frame(lk)
+        urow.pack(fill="x")
+        ttk.Label(urow, text="Address").pack(side="left")
+        self.v_burl = tk.StringVar(value=self.cfg["booking_url"])
+        ttk.Entry(urow, textvariable=self.v_burl, width=28).pack(side="left", padx=4, fill="x", expand=True)
+        brow = ttk.Frame(lk)
+        brow.pack(fill="x", pady=(4, 0))
+        self.connect_btn = ttk.Button(brow, text="Connect to XI Booking", command=self.link_connect)
+        self.connect_btn.pack(side="left")
+        self.unpair_btn = ttk.Button(brow, text="Disconnect", command=self.link_unpair)
+        self.unpair_btn.pack(side="left", padx=4)
+        self.pair_code_label = tk.Label(lk, text="", font=("Consolas", 22, "bold"), fg="#222")
+        self.pair_code_label.pack(anchor="w")
+        self.link_status = ttk.Label(lk, text="", foreground="#555", wraplength=320, justify="left")
+        self.link_status.pack(anchor="w")
         up = ttk.LabelFrame(f, text="Updates", padding=6)
-        up.grid(row=n + 4, column=0, columnspan=2, sticky="we", pady=(14, 0))
+        up.grid(row=n + 7, column=0, columnspan=2, sticky="we", pady=(14, 0))
         ttk.Label(up, text=f"Version: {xi_update.version_text()}").pack(anchor="w")
         row = ttk.Frame(up)
         row.pack(fill="x", pady=(4, 0))
@@ -484,6 +513,7 @@ class App:
         self.engine.test_t = 0.0
 
     def toggle_blackout(self):
+        self.link.go_local()
         self.engine.blackout = not self.engine.blackout
 
     def refresh_playlist(self):
@@ -592,6 +622,7 @@ class App:
         return f"{i + 1}. {z['name']}" + (f"  ({z['area']})" if z["area"] else "")
 
     def set_area_level(self, area, v):
+        self.link.go_local()
         self.cfg["area_levels"][area] = round(float(v), 2)
         self.schedule_save()
 
@@ -653,6 +684,7 @@ class App:
 
     def change_look(self, i, look):
         """A look change made on this PC."""
+        self.link.go_local()
         self.engine.set_look(i, look)
         self.schedule_save()
         self.refresh_scenes()
@@ -687,6 +719,11 @@ class App:
             self.scene_list.insert("end", f"{'▶' if on else '  '} {sc['name']}{tag}")
         if keep and keep[0] < len(self.cfg["scenes"]):
             self.scene_list.selection_set(keep[0])
+        paired = self.link.state == "paired"
+        for b in self.scene_edit_btns:
+            b.configure(state="disabled" if paired else "normal")
+        self.scene_note.configure(text="Scenes come from XI Booking → Lighting → Scenes; edit them there. "
+                                       "Play still works here (it switches this PC to Local)." if paired else "")
         self.load_scene_form()
 
     def selected_scene(self):
@@ -714,6 +751,7 @@ class App:
     def scene_play(self):
         sc = self.selected_scene()
         if sc:
+            self.link.go_local()
             self.engine.apply_scene(sc["id"])
             self.after_scene_change()
 
@@ -751,6 +789,66 @@ class App:
             if self.cfg["current_scene"] == sc["id"]:
                 self.cfg["current_scene"] = ""
             self.after_scene_change()
+
+    def set_master(self, v):
+        self.link.go_local()
+        self.set_global("master_level", round(float(v), 2))
+
+    # XI Booking link
+    def link_tick(self):
+        try:
+            self.link.fps = self.actual_fps
+            if self.link.tick():
+                self.schedule_save()
+            self.refresh_link_ui()
+        except Exception as e:  # the link must never stop the lights
+            self.status.configure(text=f"XI Booking link error: {e}")
+        self.root.after(250, self.link_tick)
+
+    def on_link_change(self):
+        """XI Booking changed scenes, looks or dimmers: bring the screens up to date."""
+        self.v_master.set(self.cfg["master_level"])
+        self._area_keys = None
+        self.refresh_areas()
+        self.refresh_scenes()
+        self.schedule_save()
+
+    def refresh_link_ui(self):
+        lk = self.link
+        local = lk.state == "paired" and lk.mode == "local"
+        if local and not self.local_bar.winfo_ismapped():
+            self.local_label.configure(text="LOCAL: changes made on this PC. XI Booking's changes wait until you hand back.")
+            self.local_bar.pack(fill="x", before=self.local_bar.master.winfo_children()[1])
+        elif not local and self.local_bar.winfo_ismapped():
+            self.local_bar.pack_forget()
+        code = lk.pair_code
+        self.pair_code_label.configure(text=f"{code[:3]} {code[3:]}" if code else "")
+        self.link_status.configure(text=lk.message or lk.summary())
+        self.connect_btn.configure(text="Connect again" if lk.state == "paired" else
+                                   ("Cancel" if lk.state == "pairing" else "Connect to XI Booking"))
+        self.unpair_btn.configure(state="normal" if lk.state == "paired" else "disabled")
+
+    def link_connect(self):
+        if self.link.state == "pairing":
+            self.link.cancel_pairing()
+            return
+        url = self.v_burl.get().strip().rstrip("/")
+        if not url.startswith("https://") and not url.startswith("http://localhost") and not url.startswith("http://127."):
+            messagebox.showerror(APP, "The address should start with https://")
+            return
+        self.cfg["booking_url"] = url
+        self.schedule_save()
+        self.link.start_pairing()
+
+    def link_unpair(self):
+        if messagebox.askyesno(APP, "Disconnect from XI Booking? The lights keep their look; phones can't control them until you connect again."):
+            self.link.unpair()
+            self.schedule_save()
+            self.refresh_scenes()
+
+    def back_to_remote(self):
+        self.link.go_remote()
+        self.on_link_change()
 
     def toggle_zone_test(self):
         self.engine.test_zone = None if self.engine.test_zone == self.sel else self.sel
@@ -1009,7 +1107,7 @@ class App:
             f"{live} zone(s) live · {eng.packets_last_frame} universes/frame · "
             f"{self.actual_fps:.0f}/{cfg['fps']} fps · "
             f"bri {cfg['brightness']:.2f} · contrast {cfg['contrast']:.2f}{' · grayscale' if cfg['grayscale'] else ''}\n"
-            f"{box_txt}{net_err}"))
+            f"{box_txt}{net_err}\n{self.link.summary()}"))
 
     # ------------------------------------------------------------ updates ---
     def update_tick(self):
@@ -1140,6 +1238,7 @@ def selftest():
     assert int(eng.zone_grids[0].max()) > 0, "no pixel data"
     eng.nodes.close()
     core.core_selftest()
+    xi_link.link_selftest()
     tk.Tcl()  # Tcl/Tk runtime bundled
     assert xi_update.version_text()
     print("selftest ok")
