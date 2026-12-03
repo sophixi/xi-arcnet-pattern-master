@@ -47,6 +47,18 @@ Install Python 3.10+ (tick **Add python.exe to PATH**), run `setup_windows.bat` 
 
 Keys (while not typing in a field): `space` pause · `n`/`p` next/previous · `t` test pattern · `b` blackout. Closing the app blacks out every zone.
 
+### Areas, looks and scenes
+
+- **Zones tab:** give each zone an **Area** (Bar, Hallway…). **Test this zone** lights only that zone with the test pattern.
+- **Areas tab:** master and area dimmers, and each zone's **look**: *Follow main picture* (the original behaviour, the default), *Solid colour*, *Pattern* (its own pattern, colour, speed and size), *Media file*, or *Off*. White-only zones (layout `L`) get brightness and patterns, no colour.
+- **Scenes tab:** a scene keeps every zone's look and fades to it. **Save as new…**, **Update**, double-click to play.
+- **Settings → Start with Windows:** the exe starts at login, minimised, on the last scene (on by default).
+- The status line shows whether each zone's Art-Net box answers (Art-Net poll every 10 seconds).
+
+### Phone control (XI Booking → Lighting)
+
+**Settings → Phone control → Connect** shows a 6-digit code: type it in XI Booking under **Lighting → Setup**. From then on the PC follows XI Booking (scenes, live changes, dimmers, blackout, tonight's cues) and reports its zones and box health. It only calls out, so nothing is opened on the venue network; the PC needs internet on its second network port. Any change made on the PC switches it to **Local** until **Back to remote** (Areas tab) or **Take back control** in XI Booking. Cues fire on this PC's clock, so they still fire if the internet drops; the last state is saved and comes back after a restart. Scenes are edited in XI Booking once connected.
+
 ### Adding more DMX lights
 
 Click **Add** and set the zone up for the fixture:
@@ -63,6 +75,7 @@ Layout letters: `L` luminance · `R G B W` colour · `A` amber · `D` fixed 255 
 
 - `xi_pattern_master.py`: the app (Tkinter UI)
 - `xi_patterns.py`: built-in patterns
-- `xi_core.py`: engine (sources, zones, Art-Net). Running `python xi_core.py --headless` runs it without a window.
+- `xi_core.py`: engine (sources, zones, looks, scenes, Art-Net, box health). Running `python xi_core.py --headless` runs it without a window.
+- `xi_link.py`: the link to XI Booking (pairing, remote/local, cues).
 - `CLAUDE.md`: technical guide (architecture, pipeline, build/update) for anyone or any AI working on the code
 - `xi_config.json`: your settings, created on first run (git-ignored)

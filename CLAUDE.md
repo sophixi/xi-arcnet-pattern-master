@@ -13,7 +13,7 @@ People: **Sophi** (owner, `sophixi` on GitHub) and **Ian**, who builds and patch
 | Layout | **12 rows × 35 bulbs**, one universe per row, channels 1–35 |
 | Bulbs | **White-only LED bulbs**, 1 channel each (`L`, 0–255), no color |
 
-Extra zones (RGB pars and similar) are planned but don't exist yet. The default config includes a disabled example zone.
+Extra zones: 7 areas of RGB pars and similar are being wired (Dec 2026; one Art-Net box per area at 2.0.0.101–107, universes 0:0:0–0:0:13; crew wiring guide linked from the XI Booking project doc claude/spec-lighting-zones.md). The default config includes a disabled example zone.
 
 ## Files
 
@@ -67,6 +67,15 @@ Fields: `name, enabled, ip, net (0–127), subnet (0–15), universe (0–15), s
 - `zone_problems()` flags overflow past 512 or a bad IP. A zone with problems still previews but **isn't sent**.
 - Several zones can write into the same universe (e.g. pars at channel 101 of the array's universe 0:3:0). Buffers are merged by `(ip, port)`.
 
+## Looks, scenes and the XI Booking link (Dec 2026)
+
+- Every zone has `id` (fixed, made on first load; duplicated ids are renewed), `area` and `look` (`normalize_look`: mode follow|solid|pattern|media|off, color, color2, level, pattern, speed, scale, media). **follow** is the old pipeline and the default, so old configs output exactly as before (`core_selftest` checks this). Other modes render per zone at the zone's own size in `Engine.render_look` (patterns per zone, slot "cur"/"old" during fades).
+- `Engine.zone_output`: look → fade blend (`set_look(i, look, fade)`) → zone trim × `master_level` × `area_levels[area]`. Blackout still zeroes everything after.
+- Scenes (`cfg["scenes"]`: id, name, fade, looks {zone id: look}, renter_ok); `apply_scene` only touches zones the scene names. `capture_scene` saves current looks.
+- `NodeWatcher` binds UDP 6454 (SO_REUSEADDR), unicasts ArtPoll to each zone IP every 10 s, records ArtPollReply. Can't bind → health "unknown", output unaffected.
+- `xi_link.Link` (runs its HTTP on one thread; `tick()` on the Tk thread every 250 ms): pairing via `/api/public/lighting/pair`, then `GET /api/public/lighting/device?v=` (Bearer key) and `POST` status / cueFired. XI Booking's payload (scenes, overrides, master, areaLevels, blackout, holdUntil, cues, claim) is applied only in remote mode and saved as `link_cache`. `go_local()` is called by every look/scene/dimmer/blackout change made in the UI. Cues fire when their time passes between two ticks (never ones before start-up). `link_selftest` covers it without a network.
+- XI Booking side: docs/features/lighting.md in sophixi/xi-booking-software. Keep `normalize_look` and XI Booking's `src/lib/lighting.ts normalizeLook` and `PATTERNS` in step.
+
 ## Sources
 
 - **VideoSource:** OpenCV FFmpeg backend with `CAP_PROP_HW_ACCELERATION = VIDEO_ACCELERATION_ANY` for **GPU decoding** (D3D11 on Windows), falling back to CPU. It plays at the file's own fps by accumulating `dt`. When several frames have to be skipped it `grab()`s them without decoding and only `retrieve()`s the last. The fitted frame (crop or stretch to the canvas) is cached until the frame changes. It loops at the end.
@@ -115,6 +124,6 @@ Saving is debounced (600ms) and atomic (write to `.tmp`, then `os.replace`).
 
 - **Linux test environment:** `/usr/bin/python3.12` has tkinter; install `opencv-python-headless numpy`. Run the GUI with `xvfb-run -a -s "-screen 0 1280x800x24" python3.12 xi_pattern_master.py`. Take screenshots with `import -window root out.png`.
 - **Fake Art-Net receiver:** bind UDP `127.0.0.1:6454` and point a zone's IP at `127.0.0.1`. Packet layout: `"Art-Net\0"`, OpCode `0x5000` little-endian, ProtVer 14, Sequence, Physical, SubUni (low byte of port address), Net (high 7 bits), Length (big-endian), then data.
-- **Before pushing,** always run `python xi_pattern_master.py --selftest`. CI rebuilds and republishes the exe on every push to `main`, and the scheduled updater installs it at 8am. **Anything pushed to main reaches the venue PC the next morning.**
+- **Before pushing,** always run `python xi_pattern_master.py --selftest` (it also runs `core_selftest` and `link_selftest`). CI rebuilds and republishes the exe on every push to `main`, and the scheduled updater installs it at 8am. **Anything pushed to main reaches the venue PC the next morning.**
 - Commit as `sophixi <sophi@outland.club>`.
 - Don't run Resolume Arena and this app against the same node at the same time. Both send to 2.0.0.200.

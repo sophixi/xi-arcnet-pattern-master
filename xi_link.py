@@ -1,7 +1,7 @@
 """
 XI Pattern Master — link to XI Booking (Lighting → Live on staff phones).
 
-Pairing: Settings → Connect to XI Booking asks XI Booking for a 6-digit code and shows it; someone types it on
+Pairing: Settings → Phone control → Connect asks XI Booking for a 6-digit code and shows it; someone types it on
 Lighting → Setup; the PC then gets its own key (kept in xi_config.json as booking_token).
 
 Once paired the PC only ever calls out (nothing is opened at the venue):

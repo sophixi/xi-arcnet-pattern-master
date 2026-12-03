@@ -448,7 +448,7 @@ class App:
         self.v_startup = tk.BooleanVar(value=self.cfg["start_with_windows"])
         ttk.Checkbutton(f, text="Start with Windows (minimised, last scene)", variable=self.v_startup,
                         command=self.toggle_startup).grid(row=n + 5, column=0, columnspan=2, sticky="w", pady=(10, 0))
-        lk = ttk.LabelFrame(f, text="XI Booking (Lighting on staff phones)", padding=6)
+        lk = ttk.LabelFrame(f, text="Phone control (XI Booking → Lighting)", padding=6)
         lk.grid(row=n + 6, column=0, columnspan=2, sticky="we", pady=(14, 0))
         urow = ttk.Frame(lk)
         urow.pack(fill="x")
@@ -457,7 +457,7 @@ class App:
         ttk.Entry(urow, textvariable=self.v_burl, width=28).pack(side="left", padx=4, fill="x", expand=True)
         brow = ttk.Frame(lk)
         brow.pack(fill="x", pady=(4, 0))
-        self.connect_btn = ttk.Button(brow, text="Connect to XI Booking", command=self.link_connect)
+        self.connect_btn = ttk.Button(brow, text="Connect", command=self.link_connect)
         self.connect_btn.pack(side="left")
         self.unpair_btn = ttk.Button(brow, text="Disconnect", command=self.link_unpair)
         self.unpair_btn.pack(side="left", padx=4)
@@ -825,7 +825,7 @@ class App:
         self.pair_code_label.configure(text=f"{code[:3]} {code[3:]}" if code else "")
         self.link_status.configure(text=lk.message or lk.summary())
         self.connect_btn.configure(text="Connect again" if lk.state == "paired" else
-                                   ("Cancel" if lk.state == "pairing" else "Connect to XI Booking"))
+                                   ("Cancel" if lk.state == "pairing" else "Connect"))
         self.unpair_btn.configure(state="normal" if lk.state == "paired" else "disabled")
 
     def link_connect(self):
