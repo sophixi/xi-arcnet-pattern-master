@@ -1,0 +1,126 @@
+"""
+XI Pattern Master — self-updater (Windows .exe builds).
+
+The GitHub Actions build stamps xi_version.py with the commit SHA it was built
+from and publishes XI-Pattern-Master-Windows.zip on the release tagged
+"latest" (target_commitish = that SHA). The app compares its own BUILD_SHA to
+the release's; if they differ it downloads the zip, extracts the exe to a temp
+folder, runs `<new exe> --selftest`, and only if that passes hands off to a
+small batch script that waits for this process to exit, backs up the current
+exe as "<name>.previous.exe", copies the new one over it and relaunches.
+
+Everything here is blocking; the app calls it from a background thread.
+Running from source (not frozen) can check but never installs.
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import zipfile
+
+REPO = "sophixi/xi-arcnet-pattern-master"
+API_URL = f"https://api.github.com/repos/{REPO}/releases/tags/latest"
+ASSET_NAME = "XI-Pattern-Master-Windows.zip"
+EXE_NAME = "XI Pattern Master.exe"
+CREATE_NO_WINDOW = 0x08000000
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+
+try:
+    import xi_version
+    BUILD_SHA = getattr(xi_version, "BUILD_SHA", "dev")
+    BUILD_DATE = getattr(xi_version, "BUILD_DATE", "")
+except ImportError:
+    BUILD_SHA, BUILD_DATE = "dev", ""
+
+
+def version_text():
+    if BUILD_SHA == "dev":
+        return "development (running from source)"
+    return f"{BUILD_SHA[:7]}" + (f"  built {BUILD_DATE}" if BUILD_DATE else "")
+
+
+def can_self_update():
+    return bool(getattr(sys, "frozen", False)) and sys.platform.startswith("win") and BUILD_SHA != "dev"
+
+
+def check(timeout=15):
+    """Return dict(sha, url, size, published) for the latest release. Raises on network/API errors."""
+    req = urllib.request.Request(API_URL, headers={"Accept": "application/vnd.github+json",
+                                                   "User-Agent": "XI-Pattern-Master"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.load(r)
+    asset = next((a for a in data.get("assets", []) if a.get("name") == ASSET_NAME), None)
+    if not asset:
+        raise RuntimeError("latest release has no Windows build yet")
+    return {"sha": data.get("target_commitish", ""), "url": asset["browser_download_url"],
+            "size": asset.get("size", 0), "published": data.get("published_at", "")}
+
+
+def is_newer(info):
+    return bool(info.get("sha")) and info["sha"] != BUILD_SHA
+
+
+def download_and_verify(info, timeout=60):
+    """Download the release zip, extract the exe, run its self-test. Returns the new exe path."""
+    d = tempfile.mkdtemp(prefix="xi_update_")
+    zpath = os.path.join(d, ASSET_NAME)
+    req = urllib.request.Request(info["url"], headers={"User-Agent": "XI-Pattern-Master"})
+    with urllib.request.urlopen(req, timeout=timeout) as r, open(zpath, "wb") as f:
+        while True:
+            chunk = r.read(1 << 16)
+            if not chunk:
+                break
+            f.write(chunk)
+    with zipfile.ZipFile(zpath) as z:
+        member = next((n for n in z.namelist() if n.replace("\\", "/").endswith(EXE_NAME)), None)
+        if not member:
+            raise RuntimeError("downloaded zip has no exe")
+        new_exe = z.extract(member, d)
+    flags = CREATE_NO_WINDOW if sys.platform.startswith("win") else 0
+    r = subprocess.run([new_exe, "--selftest"], timeout=180, creationflags=flags)
+    if r.returncode != 0:
+        raise RuntimeError(f"new version failed its self-test (exit {r.returncode}); not installed")
+    return new_exe
+
+
+def install_and_restart(new_exe, cur=None, pids=None, relaunch=True):
+    """Hand off to a batch script that swaps the exe once we exit, then relaunches it.
+    The caller must quit the app straight after this returns.
+    (cur / pids / relaunch are overridable so the CI build can test the swap for real.)"""
+    cur = cur or sys.executable
+    bak = os.path.splitext(cur)[0] + ".previous.exe"
+    if pids is None:
+        pids = {os.getpid(), os.getppid()}  # one-file exes run as a bootloader parent + child
+    wait = "\n".join(
+        f':wait{p}\ntasklist /FI "PID eq {p}" /NH 2>nul | find " {p} " >nul\n'
+        f'if not errorlevel 1 ( ping -n 2 127.0.0.1 >nul & goto wait{p} )' for p in pids)
+    bat = os.path.join(os.path.dirname(new_exe), "apply_update.bat")
+    with open(bat, "w", encoding="ascii", errors="replace") as f:
+        f.write(f"""@echo off
+{wait}
+copy /Y "{cur}" "{bak}" >nul
+set tries=0
+:copy
+copy /Y "{new_exe}" "{cur}" >nul
+if not errorlevel 1 goto launch
+set /a tries+=1
+if %tries% GEQ 30 ( copy /Y "{bak}" "{cur}" >nul & goto launch )
+ping -n 2 127.0.0.1 >nul
+goto copy
+:launch
+{'start "" "' + cur + '"' if relaunch else 'echo done> "' + cur + '.swapped"'}
+""")
+    # Hidden console (so ping/tasklist don't flash windows), own process group, and break away
+    # from any job object so the script survives this process exiting.
+    base = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    for flags in (base | CREATE_BREAKAWAY_FROM_JOB, base):
+        try:
+            subprocess.Popen(["cmd", "/c", bat], creationflags=flags, close_fds=True,
+                             cwd=os.path.dirname(cur))
+            return
+        except OSError:
+            continue
+    raise RuntimeError("could not start the update script")

@@ -8,9 +8,12 @@ and any other Art-Net DMX fixtures, organised as zones. Runs fully offline.
 Settings live in xi_config.json next to this file and are saved automatically.
 Keys (when not typing in a field): space pause, n/p next/prev, t test, b blackout.
 """
+import datetime
 import math
 import os
+import queue
 import sys
+import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -19,6 +22,7 @@ import cv2
 import numpy as np
 
 import xi_core as core
+import xi_update
 
 APP = "XI Pattern Master"
 HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
@@ -73,6 +77,10 @@ class App:
         self.refresh_playlist()
         self.refresh_zone_list()
         self.load_zone_form()
+        self._upd_q = queue.Queue()
+        self._upd_busy = False
+        self._upd_retry_at = 0.0
+        root.after(5000, self.update_tick)
         root.bind_all("<KeyPress>", self.on_key)
         root.protocol("WM_DELETE_WINDOW", self.quit)
         self.loop()
@@ -301,6 +309,28 @@ class App:
         bar.grid(row=n + 3, column=0, columnspan=2, sticky="we")
         ttk.Button(bar, text="Export config…", command=self.export_cfg).pack(side="left")
         ttk.Button(bar, text="Import config…", command=self.import_cfg).pack(side="left", padx=4)
+
+        up = ttk.LabelFrame(f, text="Updates", padding=6)
+        up.grid(row=n + 4, column=0, columnspan=2, sticky="we", pady=(14, 0))
+        ttk.Label(up, text=f"Version: {xi_update.version_text()}").pack(anchor="w")
+        row = ttk.Frame(up)
+        row.pack(fill="x", pady=(4, 0))
+        self.v_auto = tk.BooleanVar(value=self.cfg["auto_update"])
+        ttk.Checkbutton(row, text="Auto-update every day at", variable=self.v_auto,
+                        command=lambda: self.set_global("auto_update", self.v_auto.get())).pack(side="left")
+        self.v_uhour = tk.StringVar(value=f"{self.cfg['update_hour']:02d}:00")
+        hcb = ttk.Combobox(row, textvariable=self.v_uhour, values=[f"{h:02d}:00" for h in range(24)],
+                           width=6, state="readonly")
+        hcb.pack(side="left", padx=4)
+        hcb.bind("<<ComboboxSelected>>",
+                 lambda e: self.set_global("update_hour", int(self.v_uhour.get()[:2])))
+        ttk.Button(up, text="Check for updates now", command=lambda: self.start_update_check(manual=True)).pack(
+            anchor="w", pady=(6, 0))
+        self.update_status = ttk.Label(up, text="", foreground="#555", wraplength=320, justify="left")
+        self.update_status.pack(anchor="w", pady=(4, 0))
+        if not xi_update.can_self_update():
+            self.update_status.configure(text="Auto-install only works in the Windows .exe. "
+                                              "Running from source: update with git pull.")
         f.columnconfigure(1, weight=1)
 
     # ------------------------------------------------------------ actions ---
@@ -343,6 +373,7 @@ class App:
         s = self.playlist.curselection()
         if s:
             self.engine.load(s[0])
+            self.schedule_save()  # remember what's playing
 
     def open_media_folder(self):
         d = self.media_dir()
@@ -635,6 +666,83 @@ class App:
             f"{self.actual_fps:.0f}/{cfg['fps']} fps · "
             f"bri {cfg['brightness']:.2f} · contrast {cfg['contrast']:.2f}{' · grayscale' if cfg['grayscale'] else ''}{net_err}"))
 
+    # ------------------------------------------------------------ updates ---
+    def update_tick(self):
+        """Every 30 s: run the daily check once the update hour has passed (catches up after a
+        missed morning), retrying every 30 min if the PC was offline."""
+        try:
+            while True:
+                self.handle_update_msg(*self._upd_q.get_nowait())
+        except queue.Empty:
+            pass
+        now = datetime.datetime.now()
+        due = (self.cfg["auto_update"] and not self._upd_busy and now.hour >= self.cfg["update_hour"]
+               and self.cfg["last_update_check"] != now.date().isoformat() and time.time() >= self._upd_retry_at)
+        if due:
+            self.start_update_check(manual=False)
+        self.root.after(30000 if not self._upd_busy else 500, self.update_tick)
+
+    def start_update_check(self, manual):
+        if self._upd_busy:
+            return
+        self._upd_busy = True
+        self.update_status.configure(text="Checking for updates…")
+        self.root.after(500, self.update_tick)
+
+        def work():
+            try:
+                info = xi_update.check()
+                self._upd_q.put(("checked", info, manual))
+            except Exception as e:
+                self._upd_q.put(("error", f"Update check failed: {e}", manual))
+        threading.Thread(target=work, daemon=True).start()
+
+    def handle_update_msg(self, kind, payload, manual):
+        today = datetime.date.today().isoformat()
+        if kind == "error":
+            self._upd_busy = False
+            self._upd_retry_at = time.time() + 1800
+            self.update_status.configure(text=payload + "  (will retry in 30 min)" if not manual else payload)
+            return
+        if kind == "checked":
+            info = payload
+            self.cfg["last_update_check"] = today
+            self.schedule_save()
+            stamp = datetime.datetime.now().strftime("%H:%M")
+            if not xi_update.is_newer(info):
+                self._upd_busy = False
+                self.update_status.configure(text=f"Up to date (checked {stamp}).")
+                return
+            if not xi_update.can_self_update():
+                self._upd_busy = False
+                self.update_status.configure(text=f"New version {info['sha'][:7]} available. "
+                                                  "Download it from the GitHub release page.")
+                return
+            if manual and not messagebox.askyesno(
+                    APP, f"Version {info['sha'][:7]} is available.\n\nDownload, test and install it now? "
+                         "The app will restart and resume what's playing."):
+                self._upd_busy = False
+                self.update_status.configure(text=f"Update {info['sha'][:7]} available (not installed).")
+                return
+            self.update_status.configure(text=f"Downloading and testing {info['sha'][:7]}…")
+
+            def work():
+                try:
+                    self._upd_q.put(("verified", xi_update.download_and_verify(info), manual))
+                except Exception as e:
+                    self._upd_q.put(("error", f"Update not installed: {e}", manual))
+            threading.Thread(target=work, daemon=True).start()
+            return
+        if kind == "verified":
+            self.update_status.configure(text="Installing update and restarting…")
+            try:
+                xi_update.install_and_restart(payload)
+            except Exception as e:
+                self._upd_busy = False
+                self.update_status.configure(text=f"Update not installed: {e}")
+                return
+            self.quit()
+
     def bulbs(self, grid, layout, max_w):
         """Draw a zone as round bulbs, vectorised (no per-bulb Python loop)."""
         rows, cols = grid.shape[:2]
@@ -686,6 +794,7 @@ def selftest():
     assert eng.packets_last_frame == 12, eng.packets_last_frame
     assert int(eng.zone_grids[0].max()) > 0, "no pixel data"
     tk.Tcl()  # Tcl/Tk runtime bundled
+    assert xi_update.version_text()
     print("selftest ok")
 
 

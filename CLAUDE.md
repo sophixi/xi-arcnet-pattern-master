@@ -1,0 +1,120 @@
+# XI Pattern Master: technical guide for Claude sessions
+
+XI Pattern Master drives the pixel lighting array at XI, a Seattle nightclub, over **Art-Net**. It can also drive extra DMX fixtures, which it organizes as **zones**. Content can be looping video, panning images or built-in generative patterns, with a live preview. It is a Python/Tkinter desktop app. GitHub Actions ships it as a one-file Windows `.exe`, and the show PC runs that `.exe` **offline** except for a daily update check.
+
+People: **Sophi** (owner, `sophixi` on GitHub) and **Ian**, who builds and patches the array. Ian tests on the real hardware.
+
+## The hardware (main array)
+
+| | |
+|---|---|
+| Node | Art-Net, IP **2.0.0.200**, mask 255.0.0.0 (show PC uses e.g. 2.0.0.10) |
+| Addressing | Net 0, **Sub-Net 3**, Universes **0–11** → 15-bit port addresses 48–59 |
+| Layout | **12 rows × 35 bulbs**, one universe per row, channels 1–35 |
+| Bulbs | **White-only LED bulbs**, 1 channel each (`L`, 0–255), no color |
+
+Extra zones (RGB pars and similar) are planned but don't exist yet. The default config includes a disabled example zone.
+
+## Files
+
+| File | Role |
+|---|---|
+| `xi_core.py` | Engine. Config schema and normalization, sources (video, pan image, pattern), zone sampling, pixel encoding, Art-Net sender, `Engine.tick()`. Has no GUI imports. `python xi_core.py --headless` runs it without a window. |
+| `xi_patterns.py` | Built-in grayscale patterns (`PATTERNS` dict: name → class). |
+| `xi_pattern_master.py` | Tkinter app: the Play / Adjust / Zones / Settings tabs, preview drawing, scheduler and update UI. `--selftest` runs a non-GUI check. |
+| `xi_update.py` | Self-updater (GitHub release check, download, verify, swap). |
+| `xi_version.py` | `BUILD_SHA` / `BUILD_DATE`. Set to `"dev"` in git; **CI overwrites it** at build time. |
+| `ci_test_update_swap.py` | CI-only test of the updater's batch-script exe swap on real Windows. |
+| `.github/workflows/build-exe.yml` | Builds, self-tests and publishes the exe. |
+| `xi_config.json` | Runtime settings, next to the exe or script. Git-ignored and auto-saved. |
+| `media/` | The user's videos and images. Git-ignored except `.gitkeep`. |
+
+## Frame pipeline (`Engine.tick(dt)`)
+
+```
+source.render(dt, cfg) ──► canvas (canvas_w × canvas_h BGR, default 350×120)
+   │  grayscale (optional) applied to the rendered frame
+   ▼
+adjusted = look_lut[canvas]          # contrast around mid-grey, THEN brightness
+   │                                  # brightness: 0 → black, 0.5 → unchanged, 1 → white
+   ▼  for each enabled zone:
+grid = sample_zone(adjusted, zone)   # crop zone.region (normalised x,y,w,h) → resize INTER_AREA
+                                     # to zone rows×cols. Test mode: test_grid() instead.
+grid = colorize(grid, hue, tint)     # ONLY if tint>0 and the layout has colour letters
+grid *= zone.brightness              # per-zone trim
+enc  = encode_pixels(grid, layout, gamma_lut)   # → rows×cols×len(layout) channel bytes
+zone_patch(zone, enc) → (port_address, start_offset, bytes) writes
+   ▼
+merge into buffers[(ip, port_address)] = bytearray(512); send each universe once per frame
+```
+
+Key decisions:
+- **Look (contrast and brightness) is applied to the canvas before sampling**, so the preview matches the output. Brightness comes after contrast, so its ends are absolute: at 0 every channel is 0, and at 1 every channel is 255, whatever the contrast.
+- **The output LUT is gamma only** (`build_lut(gamma)`, default 2.2). Gamma maps 0→0 and 255→255.
+- **Colorize never touches `L` zones.** If it did, tinting the white array would only dim it. Color zones get `HSV(hue, tint, V=luma)`.
+- Packets carry only the used length, rounded up to an even number (Art-Net requires that). So the main array sends 36 bytes per universe.
+- **Blackout** sends full **512-channel zero frames** to every universe of every zone, enabled or not. Quitting sends the blackout 3 times in case UDP drops a packet. The software output has been verified as all zeros. If bulbs still glow, suspect another Art-Net sender being merged by the node (Resolume), or LED ghosting on the dimmer/driver.
+
+## Zones (`DEFAULT_ZONE`, `normalize_zone`)
+
+Fields: `name, enabled, ip, net (0–127), subnet (0–15), universe (0–15), start_channel (1–512), cols, rows, layout, row_per_universe, serpentine, flip_x, flip_y, brightness, region [x,y,w,h]`.
+
+- **Layout string:** one letter per DMX channel of a pixel or fixture. `L` = luma, `R G B W` = color (with `W` present, W = min(R,G,B) is subtracted from RGB), `A` = amber (approximated), `D` = fixed 255 (dimmer), `0` = fixed 0. Examples: `L`, `RGB`, `GRB`, `DRGB`, `RGBW`.
+- **Port address** = `(net << 8) | (subnet << 4) | universe`. `fmt_port()` shows it as `net:sub:uni`.
+- `row_per_universe=True`: row *r* goes to port address `base + r`, starting at `start_channel`. That's the main array.
+- `row_per_universe=False` (packed): pixels run on in row order, and when the next pixel wouldn't fit in 512 channels, writing moves to the next universe at channel 1. A pixel never straddles two universes.
+- Serpentine reverses odd rows. Flips are applied before serpentine.
+- `zone_problems()` flags overflow past 512 or a bad IP. A zone with problems still previews but **isn't sent**.
+- Several zones can write into the same universe (e.g. pars at channel 101 of the array's universe 0:3:0). Buffers are merged by `(ip, port)`.
+
+## Sources
+
+- **VideoSource:** OpenCV FFmpeg backend with `CAP_PROP_HW_ACCELERATION = VIDEO_ACCELERATION_ANY` for **GPU decoding** (D3D11 on Windows), falling back to CPU. It plays at the file's own fps by accumulating `dt`. When several frames have to be skipped it `grab()`s them without decoding and only `retrieve()`s the last. The fitted frame (crop or stretch to the canvas) is cached until the frame changes. It loops at the end.
+- **PanSource:** scales the image to the canvas height (or width, for up/down), tiles it, and scrolls by `pan_speed × span × dt` with wraparound.
+- **PatternSource** (`xi_patterns.py`): every pattern returns float 0–1.
+  - *Grid* patterns (`grid=True`: cascades, rain, scanner, sparkle, static, row wave) render at the **first enabled zone's rows × cols** and are scaled up with nearest-neighbor, so every bulb gets a crisp value.
+  - *Smooth* patterns render at **4× bulb resolution** (e.g. 140×48), not the full canvas, then get upscaled with linear interpolation. Bulbs average 4×4 blocks, so the output is the same and the maths is about 6× cheaper.
+  - Shared controls are `pattern_speed` (time multiplier) and `pattern_scale` (feature size).
+  - To add a pattern: subclass `Pattern`, implement `render(h, w, scale)` (or `render(rows, cols, scale)` with `grid=True`), and add it to `PATTERNS`. It then appears in the playlist as `◆ Name`. The self-test renders every pattern, so a broken one fails CI.
+- The playlist is all patterns first (entries are `pattern:<Name>`), then `scan_media(media_folder)`. `last_played` is saved in config and restored at startup, including after an auto-update restart.
+- Test mode replaces sampling with `test_grid()`: each row lit dim with pixel 1 at full, then each column at full. It is not affected by the look settings.
+
+## Timing and CPU
+
+- The output loop is driven by `root.after` with a **fixed-rate, drift-free schedule** (`_next += 1/fps`). The fps can only be one of `FPS_OPTIONS = [12, 24, 30, 60, 120]` (`MAX_FPS = 120`), and other values snap to the nearest option. Actual fps is measured and shown.
+- On Windows the app calls `winmm.timeBeginPeriod(1)` (`high_res_timer()`). Without it, Windows sleeps in roughly 15.6ms steps, which caps output near 64fps.
+- The **preview** runs separately from output: at most 20fps, skipped while the window is minimized, and switched off entirely with the **Show preview** checkbox. Bulbs are drawn with vectorized OpenCV, using a cached anti-aliased disc mask × a nearest-neighbor upscale of the grid. Images reach Tk as PPM data.
+- Measured on a 2-core Linux box at 60fps: Noise used 16% of a core with the preview on and 6% with it off. 1080p mp4v video used about 37% (CPU decode, since there's no GPU there).
+
+## Config (`xi_config.json`)
+
+`normalize_config()` clamps and validates every field, so treat it as the schema. Keys: `config_version (2), bind_ip, fps, brightness, contrast, hue, tint, gamma, pan_speed, pan_dir, fit, pattern_speed, pattern_scale, grayscale, canvas_w/h, media_folder, last_played, auto_update, update_hour, last_update_check, zones[]`.
+
+**Migration:** a config with `config_version < 2` resets `brightness` to 0.5 and `fps` to 60. In version 1, brightness was a 0–1 dimmer.
+
+Saving is debounced (600ms) and atomic (write to `.tmp`, then `os.replace`).
+
+## Build, release and update
+
+1. Every push to `main` runs `build-exe.yml` on `windows-latest` with Python 3.12 and `opencv-python-headless`. It:
+   - stamps `xi_version.py` with the commit SHA,
+   - runs `pyinstaller --onefile --windowed --name XIPatternMaster`,
+   - runs `XIPatternMaster.exe --selftest` (renders every pattern, decodes a generated video, checks 12 universes are produced, checks the Tk runtime is bundled),
+   - runs `ci_test_update_swap.py` (a real batch-script swap on Windows),
+   - zips it as `XI-Pattern-Master-Windows.zip` with `XI Pattern Master.exe`, `media/` and `README.md`,
+   - and replaces the GitHub release tagged **`latest`** (`target_commitish` = the SHA).
+2. **The updater** (`xi_update.py` plus `App.update_tick`) checks every 30 seconds whether a daily check is due: `auto_update` is on, the local hour is ≥ `update_hour` (default **8**), and `last_update_check` isn't today. That catches up if the PC was off at 8am. A failed check (e.g. the PC is offline) retries every 30 minutes.
+   - The check calls the public GitHub API with no login (`/releases/tags/latest`) and compares `target_commitish` with `BUILD_SHA`.
+   - If they differ, it downloads the zip in a background thread, extracts the exe and **runs `--selftest` on the new exe**. If that fails, nothing is installed.
+   - If it passes, `install_and_restart()` writes `apply_update.bat` and quits the app (which blacks out and saves config). The script waits for both PIDs, because the one-file exe runs as a bootloader parent plus a child. It then copies the current exe to `XI Pattern Master.previous.exe`, copies the new one over it (retrying up to 30 times while the file is locked, then rolling back) and relaunches.
+   - Manual **Check for updates now** asks before installing. The scheduled check installs on its own.
+   - Running from source (`BUILD_SHA == "dev"`) only reports that an update exists.
+3. The repo is **public**, so release downloads and API calls need no login.
+
+## Working on it
+
+- **Linux test environment:** `/usr/bin/python3.12` has tkinter; install `opencv-python-headless numpy`. Run the GUI with `xvfb-run -a -s "-screen 0 1280x800x24" python3.12 xi_pattern_master.py`. Take screenshots with `import -window root out.png`.
+- **Fake Art-Net receiver:** bind UDP `127.0.0.1:6454` and point a zone's IP at `127.0.0.1`. Packet layout: `"Art-Net\0"`, OpCode `0x5000` little-endian, ProtVer 14, Sequence, Physical, SubUni (low byte of port address), Net (high 7 bits), Length (big-endian), then data.
+- **Before pushing,** always run `python xi_pattern_master.py --selftest`. CI rebuilds and republishes the exe on every push to `main`, and the scheduled updater installs it at 8am. **Anything pushed to main reaches the venue PC the next morning.**
+- Commit as `sophixi <sophi@outland.club>`.
+- Don't run Resolume Arena and this app against the same node at the same time. Both send to 2.0.0.200.

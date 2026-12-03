@@ -25,6 +25,10 @@ Windows SmartScreen may warn the first time because the exe isn't code-signed. C
 
 Every push to `main` rebuilds the exe automatically through GitHub Actions (`.github/workflows/build-exe.yml`). The build self-tests the exe before publishing it.
 
+### Automatic updates
+
+The exe checks GitHub every morning at **8:00**, or at the next launch if the PC was off then. If there's a new build, it downloads it, runs the new version's self-test, and only then swaps it in. It then restarts and resumes what was playing. The previous exe is kept as `XI Pattern Master.previous.exe`. Change the time, turn it off, or use **Check for updates now** under **Settings → Updates**. The check needs internet; if the PC is offline it quietly retries every 30 minutes.
+
 ### Running from source instead
 
 Install Python 3.10+ (tick **Add python.exe to PATH**), run `setup_windows.bat` once while online, then use `run.bat`.
@@ -36,6 +40,7 @@ Install Python 3.10+ (tick **Add python.exe to PATH**), run `setup_windows.bat` 
 - **Adjust tab:** frame rate, master brightness (0 = black, 0.5 = unchanged, 1 = white; applied after contrast), **contrast**, grayscale, pattern speed and scale, pan speed and direction, video fit, and **Reset look**.
 - **Hue + Colour amount:** colours the source for zones with colour channels (RGB/RGBW pars, bars). Zones using `L` (the white main array) are never coloured and keep full brightness. Colour amount 0 means white, or the original colour when grayscale is off.
 - **Grayscale checkbox:** on by default. Converts every video and image to black and white before output and preview, to match the white-only bulbs.
+- **Show preview:** untick it during shows. The lights keep running at full frame rate, and CPU use drops to a few percent.
 - **Test pattern:** lights each row in turn (pixel 1 full, the rest dim), then each column. Use it to check universe order and wiring direction before a show.
 - **Zones tab:** each zone has its own IP, Net, Sub-Net, Universe, start channel, size, channel layout, serpentine/flip settings, brightness trim and **region**. The region is the part of the source image the zone samples. Set it by typing values or by click-dragging on the preview.
 - **Settings tab:** sending network adapter, FPS, gamma, canvas size, media folder, and config import/export.
@@ -59,4 +64,5 @@ Layout letters: `L` luminance · `R G B W` colour · `A` amber · `D` fixed 255 
 - `xi_pattern_master.py`: the app (Tkinter UI)
 - `xi_patterns.py`: built-in patterns
 - `xi_core.py`: engine (sources, zones, Art-Net). Running `python xi_core.py --headless` runs it without a window.
+- `CLAUDE.md`: technical guide (architecture, pipeline, build/update) for anyone or any AI working on the code
 - `xi_config.json`: your settings, created on first run (git-ignored)

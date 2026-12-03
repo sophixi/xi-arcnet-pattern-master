@@ -23,6 +23,13 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt pyinstaller
 
+      - name: Stamp version
+        shell: pwsh
+        run: |
+          $d = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm") + " UTC"
+          Set-Content -Path xi_version.py -Value "BUILD_SHA = `"${{ github.sha }}`"`nBUILD_DATE = `"$d`""
+          Get-Content xi_version.py
+
       - name: Build exe
         run: python -m PyInstaller --noconfirm --onefile --windowed --name XIPatternMaster xi_pattern_master.py
 
@@ -32,6 +39,9 @@ jobs:
           $p = Start-Process -FilePath "dist\XIPatternMaster.exe" -ArgumentList "--selftest" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "self-test failed with exit code $($p.ExitCode)" }
           Write-Host "self-test passed"
+
+      - name: Test self-update swap
+        run: python ci_test_update_swap.py dist\XIPatternMaster.exe
 
       - name: Package
         shell: pwsh

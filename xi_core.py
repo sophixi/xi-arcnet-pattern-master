@@ -77,6 +77,10 @@ DEFAULT_CONFIG = {
     "canvas_w": 350,             # master canvas size; aspect should match the main array
     "canvas_h": 120,
     "media_folder": "media",
+    "last_played": "",           # restored on startup (and after an auto-update restart)
+    "auto_update": True,         # exe builds: check GitHub daily and install new releases
+    "update_hour": 8,            # local hour of the daily check
+    "last_update_check": "",     # YYYY-MM-DD of the last successful daily check
     "zones": [
         dict(DEFAULT_ZONE, name="Main Array", ip="2.0.0.200", net=0, subnet=3, universe=0,
              start_channel=1, cols=35, rows=12, layout="L", row_per_universe=True),
@@ -152,6 +156,10 @@ def normalize_config(c):
     if out["fit"] not in FIT_MODES:
         out["fit"] = "crop"
     out["grayscale"] = bool(out["grayscale"])
+    out["auto_update"] = bool(out["auto_update"])
+    out["update_hour"] = clamp(int(out["update_hour"]), 0, 23)
+    out["last_played"] = str(out["last_played"])
+    out["last_update_check"] = str(out["last_update_check"])
     out["contrast"] = clamp(float(out["contrast"]), 0.0, 3.0)
     out["hue"] = float(out["hue"]) % 360
     out["tint"] = clamp(float(out["tint"]), 0.0, 1.0)
@@ -579,6 +587,8 @@ class Engine:
         self.adjusted = self.canvas
         self._lut = None
         self.rescan()
+        if cfg.get("last_played") in self.playlist:
+            self.load(self.playlist.index(cfg["last_played"]))
 
     # media
     def media_dir(self):
@@ -606,6 +616,7 @@ class Engine:
         self.index = i % len(self.playlist)
         try:
             self.source = open_source(self.playlist[self.index])
+            self.cfg["last_played"] = self.playlist[self.index]
             self.test_mode = False
         except IOError as e:
             self.error = str(e)
