@@ -7,6 +7,7 @@ Lighting → Setup; the PC then gets its own key (kept in xi_config.json as book
 Once paired the PC only ever calls out (nothing is opened at the venue):
   GET  /api/public/lighting/device?v=<version>   what should be playing (scenes, live changes, dimmers, cues)
   POST /api/public/lighting/device                {"status": …} its zones and box health, or {"cueFired": id}
+  GET  /api/public/lighting/media?file=<name>     a picture uploaded on Lighting → Live, saved into the media folder
 
 Remote mode applies what XI Booking says. Any change made on this PC switches to Local mode, and XI Booking's
 changes wait until someone presses Back to remote here or Take back control in XI Booking. Tonight's cues are
@@ -17,17 +18,26 @@ The network calls run on one background thread; everything that touches the engi
 through tick().
 """
 import datetime
+import hashlib
 import json
+import os
+import re
 import queue
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import xi_core as core
 
 PAIR_PATH = "/api/public/lighting/pair"
 DEVICE_PATH = "/api/public/lighting/device"
+MEDIA_PATH = "/api/public/lighting/media"
+MAX_MEDIA_BYTES = 25 * 1024 * 1024
+DOWNLOAD_TIMEOUT = 120.0
+DOWNLOAD_RETRY = 60.0
+SAFE_FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
 STATUS_EVERY = 30.0
 RETRY_AFTER_ERROR = 15.0
 TIMEOUT = 8.0
@@ -64,10 +74,14 @@ class Link:
         self.fired = set()
         self._cue_check = now()        # cues before start-up never fire late
         self.on_change = None          # app hook: refresh screens after XI Booking changed something
+        self._want = {}                # file name -> sha256 still to download into the media folder
+        self._retry_at = {}            # file name -> time a failed download is tried again
+        self._sha_cache = {}           # path -> (mtime, size, sha256)
         if cfg["booking_token"]:
             self.state = "paired"
             if self.payload:
                 self.apply(self.payload, first=True)
+                self.want_media(self.payload.get("media"))
         threading.Thread(target=self._worker, daemon=True).start()
 
     # ------------------------------------------------------------ network (background thread) ----
@@ -75,7 +89,7 @@ class Link:
         while True:
             kind, args = self._jobs.get()
             try:
-                self._results.put((kind, self._call(*args), None))
+                self._results.put((kind, self._download(*args) if kind == "download" else self._call(*args), None))
             except Exception as e:  # network down, server error: reported, retried later
                 self._results.put((kind, None, e))
 
@@ -94,6 +108,60 @@ class Link:
             if e.code == 401:
                 return {"unpaired": True}
             raise
+
+    def _download(self, name, sha):
+        """Fetch one uploaded picture into the media folder (background thread). Checked against its SHA-256, written
+        to a temporary name first, so a half-downloaded file never shows up in the playlist."""
+        url = self.cfg["booking_url"] + MEDIA_PATH + "?file=" + urllib.parse.quote(name)
+        req = urllib.request.Request(url, method="GET")
+        req.add_header("User-Agent", f"XI-Pattern-Master/{self.app_version}")
+        req.add_header("Authorization", f"Bearer {self.cfg['booking_token']}")
+        with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT) as r:
+            data = r.read(MAX_MEDIA_BYTES + 1)
+        return self.save_media(name, sha, data)
+
+    def save_media(self, name, sha, data):
+        if len(data) > MAX_MEDIA_BYTES:
+            raise ValueError("file too big")
+        if hashlib.sha256(data).hexdigest() != sha:
+            raise ValueError("file didn't match")
+        folder = self.engine.media_dir()
+        os.makedirs(folder, exist_ok=True)
+        part = os.path.join(folder, "." + name + ".part")
+        with open(part, "wb") as f:
+            f.write(data)
+        os.replace(part, os.path.join(folder, name))
+        return {"file": name}
+
+    def _file_sha(self, path):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        hit = self._sha_cache.get(path)
+        if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
+            return hit[2]
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+        self._sha_cache[path] = (st.st_mtime, st.st_size, h.hexdigest())
+        return self._sha_cache[path][2]
+
+    def want_media(self, items):
+        """XI Booking's list of uploaded pictures: anything missing (or different) here is queued for download."""
+        folder = self.engine.media_dir()
+        for it in items or []:
+            if not isinstance(it, dict):
+                continue
+            name, sha = str(it.get("file") or ""), str(it.get("sha256") or "").lower()
+            ext = os.path.splitext(name)[1].lower()
+            if not SAFE_FILE.match(name) or ext not in core.IMAGE_EXT | core.VIDEO_EXT or not re.fullmatch(r"[0-9a-f]{64}", sha):
+                continue
+            if int(it.get("size") or 0) > MAX_MEDIA_BYTES:
+                continue
+            if self._file_sha(os.path.join(folder, name)) != sha:
+                self._want[name] = sha
 
     def _send(self, kind, *args):
         self._busy = True
@@ -153,6 +221,11 @@ class Link:
                     self._send("status", "POST", DEVICE_PATH, {"status": self.status()}, self.cfg["booking_token"])
                 elif t >= self._next_sync:
                     self._send("sync", "GET", f"{DEVICE_PATH}?v={self.version}", None, self.cfg["booking_token"])
+                else:
+                    due = [n for n in self._want if self._retry_at.get(n, 0) <= t]
+                    if due:
+                        self._downloading = due[0]
+                        self._send("download", due[0], self._want[due[0]])
         changed |= self.fire_due_cues(t)
         return changed
 
@@ -161,6 +234,17 @@ class Link:
 
     def _handle(self, kind, res, err):
         t = self.now()
+        if kind == "download":
+            if err is None and res:
+                name = res.get("file")
+                self._want.pop(name, None)
+                self._retry_at.pop(name, None)
+                self.engine.rescan()
+                self._status_dirty = True
+                return True
+            # Failed: try that file again in a minute; the rest of the link carries on.
+            self._retry_at[getattr(self, "_downloading", "")] = t + DOWNLOAD_RETRY
+            return False
         if err is not None:
             self.message = f"Can't reach XI Booking ({type(err).__name__}). Lights keep their last look."
             self._next_sync = t + RETRY_AFTER_ERROR
@@ -214,6 +298,7 @@ class Link:
                 self.payload = res
                 self.cfg["link_cache"] = res
                 self.apply(res)
+                self.want_media(res.get("media"))
                 return True
         return False
 
@@ -300,6 +385,7 @@ class Link:
                 "whiteOnly": core.is_white_only(z["layout"]),
                 "fixtures": f"{z['rows'] * z['cols']} × {n} ch ({z['layout']})",
                 "ip": z["ip"],
+                "rows": z["rows"], "cols": z["cols"],
                 "universes": core.fmt_port(u[0]) + (f" to {core.fmt_port(u[-1])}" if len(u) > 1 else ""),
                 "box": eng.nodes.status(z["ip"]) if z["enabled"] else "unknown",
                 "look": z["look"],
@@ -311,6 +397,7 @@ class Link:
             "sceneId": cfg["current_scene"],
             "blackout": bool(eng.blackout),
             "zones": zones,
+            "media": [os.path.basename(p) for p in core.scan_media(eng.media_dir())][:300],
         }
         if not cfg["scenes_sent"]:
             out["localScenes"] = [{"id": s["id"], "name": s["name"], "fadeSeconds": s["fade"], "renterOk": s["renter_ok"],
@@ -393,6 +480,41 @@ def link_selftest():
     link.payload["holdUntil"] = "1970-01-01T00:20:00Z"
     link.payload["cues"].append({"id": "c2", "at": "1970-01-01T00:17:00Z", "sceneId": "s1", "label": "Held"})
     assert not link.fire_due_cues(1021.0), "held cues don't fire"
+
+    # the status report carries each zone's grid and the media folder's files
+    st = link.status()
+    assert st["zones"][0]["rows"] == 12 and st["zones"][0]["cols"] == 35 and st["media"] == []
+
+    # pictures uploaded on Live are downloaded (checked against their SHA-256) and picked up by the playlist
+    import hashlib as _h
+    import cv2 as _cv2
+    import numpy as _np
+    ok, png = _cv2.imencode(".png", _np.full((24, 70, 3), 200, _np.uint8))
+    png = png.tobytes()
+    sha = _h.sha256(png).hexdigest()
+    link.want_media([{"file": "flyer-1a2b3c4d.png", "sha256": sha, "size": len(png)},
+                     {"file": "../evil.png", "sha256": sha, "size": 1}, {"file": "x.exe", "sha256": sha, "size": 1}])
+    assert list(link._want) == ["flyer-1a2b3c4d.png"], "unsafe names and types are refused"
+    sent.clear()
+    link._busy = False
+    link._next_status = clock[0] + 99
+    link._next_sync = clock[0] + 99
+    link.tick()
+    assert sent and sent[-1][0] == "download" and sent[-1][1][0] == "flyer-1a2b3c4d.png"
+    try:
+        link.save_media("flyer-1a2b3c4d.png", sha, png + b"x")
+        raise AssertionError("a changed file must be refused")
+    except ValueError:
+        pass
+    assert link._handle("download", link.save_media("flyer-1a2b3c4d.png", sha, png), None)
+    assert not link._want and any(p.endswith("flyer-1a2b3c4d.png") for p in eng.playlist)
+    assert link.status()["media"] == ["flyer-1a2b3c4d.png"]
+    link.want_media([{"file": "flyer-1a2b3c4d.png", "sha256": sha, "size": len(png)}])
+    assert not link._want, "a file already here isn't downloaded again"
+    link._downloading = "other.png"
+    link._want["other.png"] = sha
+    assert not link._handle("download", None, IOError("offline")) and link._retry_at["other.png"] > clock[0]
+    link._want.clear()
 
     # a restart comes back from the saved state; an unknown key unpairs
     link2 = Link(cfg, eng, now=lambda: clock[0])

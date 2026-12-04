@@ -645,14 +645,18 @@ class App:
             white = core.is_white_only(z["layout"])
             mode = lk["mode"]
             on = {"pattern": mode == "pattern", "media": mode == "media",
-                  "speed": mode == "pattern", "scale": mode == "pattern", "level": mode != "off"}
+                  "speed": mode in ("pattern", "media", "draw"), "scale": mode == "pattern", "level": mode != "off"}
             for k, enabled in on.items():
                 self.lv[k][1].configure(state=("readonly" if k in ("pattern", "media") else "normal") if enabled else "disabled")
             self.btn_c1.configure(state="normal" if mode in ("solid", "pattern") and not white else "disabled")
             self.btn_c2.configure(state="normal" if mode == "pattern" and not white else "disabled")
-            self.white_note.configure(text="White-only bulbs: brightness and patterns, no colour." if white else
-                                      ("Follow main picture: this zone shows its region of what's on the Play tab."
-                                       if mode == "follow" else ""))
+            notes = {"follow": "Follow main picture: this zone shows its region of what's on the Play tab.",
+                     "draw": "Words or drawing: set from Lighting → Live on a phone. Speed 0 = still.",
+                     "media": "Still pictures: speed 0 = still, more = scrolling."}
+            note = notes.get(mode, "")
+            if white and mode not in ("draw", "media"):
+                note = "White-only bulbs: brightness and patterns, no colour."
+            self.white_note.configure(text=note)
         finally:
             self._area_loading = False
 

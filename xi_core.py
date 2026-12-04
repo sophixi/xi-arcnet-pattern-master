@@ -42,9 +42,12 @@ FIT_MODES = ["crop", "stretch"]
 LAYOUT_CHARS = set("LRGBWDA0")
 
 # What a zone shows. "follow" samples its region of the main picture (the original behaviour).
-LOOK_MODES = ["follow", "solid", "pattern", "media", "off"]
+LOOK_MODES = ["follow", "solid", "pattern", "media", "draw", "off"]
 LOOK_LABELS = {"follow": "Follow main picture", "solid": "Solid colour", "pattern": "Pattern",
-               "media": "Media file", "off": "Off"}
+               "media": "Media file", "draw": "Words or drawing", "off": "Off"}
+MAX_PIXEL_ROWS = 48
+MAX_PIXEL_COLS = 1200
+SCROLL_COLS_PER_SECOND = 8   # words and drawings scroll this many bulbs a second per 1 of speed
 MAX_FADE = 10.0
 DEFAULT_LOOK = {
     "mode": "follow",
@@ -54,7 +57,9 @@ DEFAULT_LOOK = {
     "pattern": "Noise",
     "speed": 1.0,
     "scale": 1.0,
-    "media": "",                 # file name inside the media folder
+    "media": "",                 # file name inside the media folder; still pictures: speed 0 = still, more = scroll
+    "pixels": "",                # mode "draw": rows of digits 0-9 joined by "/" (made on Lighting → Live)
+    "text": "",                  # the words the drawing was made from (shown only)
 }
 
 DEFAULT_ZONE = {
@@ -163,6 +168,65 @@ def normalize_look(look):
     if out["pattern"] not in xi_patterns.PATTERNS:
         out["pattern"] = "Noise"
     out["media"] = os.path.basename(str(out["media"] or ""))
+    out["pixels"] = normalize_pixels(out["pixels"])
+    out["text"] = "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in str(out["text"] or ""))[:120]
+    return out
+
+
+def normalize_pixels(v):
+    """A drawing as XI Booking sends it (src/lib/lighting-pixels.ts normalizePixels): digits only, at most 48 rows of
+    1200, every row the same length. "" = empty."""
+    if not isinstance(v, str) or not v:
+        return ""
+    rows = ["".join(ch for ch in r if "0" <= ch <= "9")[:MAX_PIXEL_COLS] for r in v.split("/")[:MAX_PIXEL_ROWS]]
+    width = max([len(r) for r in rows] + [0])
+    if not width:
+        return ""
+    return "/".join(r.ljust(width, "0") for r in rows)
+
+
+def pixels_array(pixels):
+    """A drawing as a float array 0-1 (rows x cols); None when empty."""
+    norm = normalize_pixels(pixels)
+    if not norm:
+        return None
+    return np.array([[int(ch) for ch in r] for r in norm.split("/")], np.float32) / 9.0
+
+
+def drawing_frame(pixels, rows, cols, scroll_cols):
+    """One frame of a drawing on the zone (same as XI Booking's preview, src/lib/lighting-preview.ts drawingFrame):
+    still drawings sit in the middle; scrolling ones come in from the right and leave on the left, with a blank zone's
+    width between repeats."""
+    src = pixels_array(pixels)
+    out = np.zeros((rows, cols), np.float32)
+    if src is None:
+        return out
+    h, w = src.shape
+    top = (rows - h) // 2
+    span = w + cols
+    shift = cols - (int(scroll_cols) % span) if scroll_cols > 0 else (cols - w) // 2
+    for r in range(rows):
+        sr = r - top
+        if not 0 <= sr < h:
+            continue
+        c0, c1 = max(0, shift), min(cols, shift + w)
+        if c1 > c0:
+            out[r, c0:c1] = src[sr, c0 - shift:c1 - shift]
+    return out
+
+
+def still_image(path, rows, cols):
+    """A picture fitted inside the zone, whole and centred, black around it (Lighting → Live, Image, still)."""
+    img = cv2.imread(path, cv2.IMREAD_COLOR)
+    if img is None:
+        raise IOError(f"can't open image {os.path.basename(path)}")
+    ih, iw = img.shape[:2]
+    k = min(cols / iw, rows / ih)
+    w, h = max(1, round(iw * k)), max(1, round(ih * k))
+    small = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
+    out = np.zeros((rows, cols, 3), np.uint8)
+    y, x = (rows - h) // 2, (cols - w) // 2
+    out[y:y + h, x:x + w] = small
     return out
 
 
@@ -874,13 +938,25 @@ class Engine:
             hi = np.array(hex_to_bgr(look["color"]) if color_zone else (255, 255, 255), np.float32)
             lo = np.array(hex_to_bgr(look["color2"]) if color_zone else (0, 0, 0), np.float32)
             grid = np.clip(lo + (hi - lo) * v + 0.5, 0, 255).astype(np.uint8)
+        elif mode == "draw":
+            st = self._zone_source(z["id"], slot, ("draw", look["pixels"]), lambda: {"scroll": 0.0})
+            st["scroll"] += dt * look["speed"] * SCROLL_COLS_PER_SECOND
+            v = drawing_frame(look["pixels"], rows, cols, st["scroll"] if look["speed"] > 0 else 0)[..., None]
+            hi = np.array(hex_to_bgr(look["color"]) if color_zone else (255, 255, 255), np.float32)
+            grid = np.clip(hi * v + 0.5, 0, 255).astype(np.uint8)
         else:  # media
             path = os.path.join(self.media_dir(), look["media"]) if look["media"] else ""
             try:
-                src = self._zone_source(z["id"], slot, ("media", path), lambda: open_source(path))
-                w, h = max(16, cols * 4), max(16, rows * 4)
-                frame = src.render(dt, dict(self.cfg, canvas_w=w, canvas_h=h))
-                grid = cv2.resize(frame, (cols, rows), interpolation=cv2.INTER_AREA)
+                still = os.path.splitext(path)[1].lower() in IMAGE_EXT and look["speed"] <= 0
+                if still:
+                    grid = self._zone_source(z["id"], slot, ("still", path, rows, cols), lambda: still_image(path, rows, cols))
+                    grid = grid.copy()
+                else:
+                    src = self._zone_source(z["id"], slot, ("media", path), lambda: open_source(path))
+                    w, h = max(16, cols * 4), max(16, rows * 4)
+                    frame = src.render(dt, dict(self.cfg, canvas_w=w, canvas_h=h,
+                                                pan_speed=(self.cfg["pan_speed"] or 0.15) * max(look["speed"], 0.0)))
+                    grid = cv2.resize(frame, (cols, rows), interpolation=cv2.INTER_AREA)
             except Exception as e:  # missing file etc: dark, show keeps running
                 self.error = f"{z['name']}: {e}"
                 return np.zeros((rows, cols, 3), np.uint8)
@@ -1089,6 +1165,35 @@ def core_selftest():
     eng.set_look(1, {"mode": "media", "media": "missing.mp4"})
     eng.tick(0.05)
     assert int(eng.zone_grids[1].max()) == 0, "a missing file goes dark, the show keeps running"
+
+    # words and drawings (from Lighting → Live): same format as XI Booking, still ones centred, scrolling ones move
+    assert normalize_pixels("19x/0") == "19/00" and normalize_pixels("") == "" and normalize_pixels(5) == ""
+    lk = normalize_look({"mode": "draw", "pixels": "9" * 3 + "/" + "0" * 3, "text": "HI\n", "speed": 0})
+    assert lk["mode"] == "draw" and lk["text"] == "HI " and lk["pixels"] == "999/000"
+    f = drawing_frame("99/99", 4, 6, 0)
+    assert f[1, 2] == 1.0 and f[1, 3] == 1.0 and f[1, 1] == 0 and f[0].max() == 0, "still: centred"
+    assert drawing_frame("9", 1, 4, 0.0).sum() == 1
+    assert drawing_frame("9", 1, 4, 1)[0, 3] == 1.0, "scrolling: comes in from the right"
+    assert drawing_frame("9", 1, 4, 4)[0, 0] == 1.0 and drawing_frame("9", 1, 4, 5).sum() == 0, "and leaves on the left"
+    eng.set_look(0, {"mode": "draw", "pixels": "/".join(["9" * 35] * 12), "speed": 0})
+    eng.tick(0.05)
+    assert int(eng.zone_grids[0].min()) == 255, "a full drawing lights every bulb of the array"
+    eng.set_look(0, {"mode": "draw", "pixels": "9", "speed": 1})
+    eng.tick(0.2)
+    eng.tick(0.2)
+    assert int(eng.zone_grids[0].max()) == 255 and int(eng.zone_grids[0].sum()) == 255 * 3, "one bulb, scrolling"
+
+    # a still picture fits inside the zone, whole and centred; with speed it pans like before
+    pic = os.path.join(d, "logo.png")
+    img = np.zeros((10, 40, 3), np.uint8)
+    img[:, :20] = 255
+    cv2.imwrite(pic, img)
+    eng.set_look(0, {"mode": "media", "media": "logo.png", "speed": 0})
+    eng.tick(0.05)
+    g = eng.zone_grids[0]
+    assert g.shape == (12, 35, 3) and int(g[6, 2].max()) == 255 and int(g[6, 33].max()) == 0, "left half lit, right dark"
+    assert int(g[0].max()) == 0, "letterboxed top and bottom"
+    eng.set_look(0, {"mode": "follow"})
 
     # scenes and fades
     eng.set_look(1, {"mode": "solid", "color": "#000000"})
