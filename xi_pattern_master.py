@@ -1244,6 +1244,9 @@ def selftest():
     core.core_selftest()
     xi_link.link_selftest()
     tk.Tcl()  # Tcl/Tk runtime bundled
+    import certifi, os as _os, xi_update  # certificates bundled, so update checks don't rely on Windows' list
+    assert _os.path.exists(certifi.where()), "certifi bundle missing"
+    assert xi_update.https_context().cert_store_stats()["x509_ca"] > 100, "too few certificates loaded"
     assert xi_update.version_text()
     print("selftest ok")
 

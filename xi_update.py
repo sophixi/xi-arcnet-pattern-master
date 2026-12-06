@@ -14,6 +14,7 @@ Running from source (not frozen) can check but never installs.
 """
 import json
 import os
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -42,6 +43,27 @@ def version_text():
     return f"{BUILD_SHA[:7]}" + (f"  built {BUILD_DATE}" if BUILD_DATE else "")
 
 
+_CTX = None
+
+
+def https_context():
+    """Certificates for web requests: Windows' own list plus certifi's.
+
+    An offline show PC's Windows list can miss a root that GitHub uses (Windows only adds roots when its own
+    browser-style checks ask for them), which made update checks fail with CERTIFICATE_VERIFY_FAILED (Dec 5).
+    certifi ships Mozilla's list inside the exe, so checks no longer depend on what Windows happens to have."""
+    global _CTX
+    if _CTX is None:
+        ctx = ssl.create_default_context()
+        try:
+            import certifi
+            ctx.load_verify_locations(certifi.where())
+        except Exception:
+            pass
+        _CTX = ctx
+    return _CTX
+
+
 def can_self_update():
     return bool(getattr(sys, "frozen", False)) and sys.platform.startswith("win") and BUILD_SHA != "dev"
 
@@ -50,7 +72,7 @@ def check(timeout=15):
     """Return dict(sha, url, size, published) for the latest release. Raises on network/API errors."""
     req = urllib.request.Request(API_URL, headers={"Accept": "application/vnd.github+json",
                                                    "User-Agent": "XI-Pattern-Master"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with urllib.request.urlopen(req, timeout=timeout, context=https_context()) as r:
         data = json.load(r)
     asset = next((a for a in data.get("assets", []) if a.get("name") == ASSET_NAME), None)
     if not asset:
@@ -68,7 +90,7 @@ def download_and_verify(info, timeout=60):
     d = tempfile.mkdtemp(prefix="xi_update_")
     zpath = os.path.join(d, ASSET_NAME)
     req = urllib.request.Request(info["url"], headers={"User-Agent": "XI-Pattern-Master"})
-    with urllib.request.urlopen(req, timeout=timeout) as r, open(zpath, "wb") as f:
+    with urllib.request.urlopen(req, timeout=timeout, context=https_context()) as r, open(zpath, "wb") as f:
         while True:
             chunk = r.read(1 << 16)
             if not chunk:

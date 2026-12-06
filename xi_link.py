@@ -30,6 +30,7 @@ import urllib.parse
 import urllib.request
 
 import xi_core as core
+from xi_update import https_context
 
 PAIR_PATH = "/api/public/lighting/pair"
 DEVICE_PATH = "/api/public/lighting/device"
@@ -102,7 +103,7 @@ class Link:
         if token:
             req.add_header("Authorization", f"Bearer {token}")
         try:
-            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            with urllib.request.urlopen(req, timeout=TIMEOUT, context=https_context()) as r:
                 return json.loads(r.read().decode() or "{}")
         except urllib.error.HTTPError as e:
             if e.code == 401:
@@ -116,7 +117,7 @@ class Link:
         req = urllib.request.Request(url, method="GET")
         req.add_header("User-Agent", f"XI-Pattern-Master/{self.app_version}")
         req.add_header("Authorization", f"Bearer {self.cfg['booking_token']}")
-        with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT) as r:
+        with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT, context=https_context()) as r:
             data = r.read(MAX_MEDIA_BYTES + 1)
         return self.save_media(name, sha, data)
 
