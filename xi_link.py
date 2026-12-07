@@ -29,6 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import xi_beat
 import xi_core as core
 from xi_update import https_context
 
@@ -308,7 +309,10 @@ class Link:
         """Copy scenes and cues; in remote mode, make the lights match."""
         eng, cfg = self.engine, self.cfg
         cfg["scenes"] = [core.normalize_scene({"id": s.get("id"), "name": s.get("name"), "fade": s.get("fadeSeconds", 2),
-                                               "looks": s.get("looks", {})}) for s in p.get("scenes", [])]
+                                               "looks": s.get("looks", {}), "beat": s.get("beat")}) for s in p.get("scenes", [])]
+        if "groups" in p:
+            self.apply_groups(p.get("groups") or [])
+        self.apply_setup(p)
         claim = int(p.get("claim", 0) or 0)
         if claim > cfg["link_claim"]:
             cfg["link_claim"] = claim
@@ -328,9 +332,69 @@ class Link:
         cfg["master_level"] = core.clamp(float(p.get("master", 1.0)), 0, 1)
         cfg["area_levels"] = {str(k): core.clamp(float(v), 0, 1) for k, v in (p.get("areaLevels") or {}).items()}
         eng.blackout = bool(p.get("blackout"))
+        if "beat" in p:
+            eng.beat = xi_beat.normalize_beat(p.get("beat"))
         self._status_dirty = True
         if self.on_change:
             self.on_change()
+
+    def apply_groups(self, groups):
+        """Lights added on XI Booking (Lighting → Lights) become zones here: added, changed and removed to match.
+        Zones made by hand on this PC (the main array) are left alone. A zone keeps its look across changes."""
+        cfg, eng = self.cfg, self.engine
+        want = {}
+        for g in groups if isinstance(groups, list) else []:
+            if not isinstance(g, dict) or not isinstance(g.get("id"), str) or not g["id"]:
+                continue
+            try:
+                net, sub, uni = core.split_port(int(g.get("port", 0)))
+                want[g["id"]] = {
+                    "id": g["id"], "source": "booking", "enabled": True,
+                    "name": str(g.get("name") or "Lights")[:60], "area": str(g.get("area") or "")[:40],
+                    "ip": str(g.get("ip") or ""), "net": net, "subnet": sub, "universe": uni,
+                    "start_channel": int(g.get("start", 1)), "cols": int(g.get("count", 1)), "rows": 1,
+                    "flip_x": bool(g.get("reverse")), "channels": g.get("channels") or [], "spots": g.get("spots") or {},
+                }
+            except (TypeError, ValueError):
+                continue
+        zones, changed = [], False
+        for z in cfg["zones"]:
+            if z.get("source") == "booking" and z["id"] not in want:
+                eng.fades.pop(z["id"], None)
+                changed = True
+                continue
+            if z["id"] in want:
+                before = dict(z)
+                z.update(core.normalize_zone(dict(z, **want.pop(z["id"]))))
+                changed = changed or before != z
+            zones.append(z)
+        for g in want.values():
+            zones.append(core.normalize_zone(dict(core.DEFAULT_ZONE, look=dict(core.DEFAULT_LOOK, mode="off"), **g)))
+            changed = True
+        if changed:
+            cfg["zones"] = zones
+            eng.test_zone = None
+            self._status_dirty = True
+
+    def apply_setup(self, p):
+        """Lights → Test and the aim pad work in local mode too: they're for setting up, not the show."""
+        eng = self.engine
+        t = p.get("test")
+        if isinstance(t, dict) and t.get("zone"):
+            if not eng.remote_test or eng.remote_test.get("id") != t.get("id"):
+                now = eng.clock()
+                eng.remote_test = {"zone": t["zone"], "id": t.get("id"), "start": now, "until": now + float(t.get("secondsLeft", 0))}
+        else:
+            eng.remote_test = None
+        a = p.get("aiming")
+        if isinstance(a, dict) and a.get("zone"):
+            try:
+                eng.remote_aim = {"zone": a["zone"], "light": int(a.get("light", -1)), "pan": core.clamp(float(a["pan"]), 0, 1),
+                                  "tilt": core.clamp(float(a["tilt"]), 0, 1), "until": eng.clock() + float(a.get("secondsLeft", 0))}
+            except (TypeError, ValueError, KeyError):
+                eng.remote_aim = None
+        else:
+            eng.remote_aim = None
 
     def cues(self):
         p = self.payload or {}
@@ -399,6 +463,7 @@ class Link:
             "blackout": bool(eng.blackout),
             "zones": zones,
             "media": [os.path.basename(p) for p in core.scan_media(eng.media_dir())][:300],
+            "beat": eng.beat_tracker.status(),
         }
         if not cfg["scenes_sent"]:
             out["localScenes"] = [{"id": s["id"], "name": s["name"], "fadeSeconds": s["fade"], "renterOk": s["renter_ok"],
@@ -516,6 +581,30 @@ def link_selftest():
     link._want["other.png"] = sha
     assert not link._handle("download", None, IOError("offline")) and link._retry_at["other.png"] > clock[0]
     link._want.clear()
+
+    # light groups from XI Booking become zones; removed ones go; the main array is untouched
+    eng.clock = lambda: clock[0]
+    grp = {"id": "gabc", "name": "Pars", "area": "VIP", "ip": "127.0.0.1", "port": 48, "start": 10, "count": 3, "reverse": True,
+           "channels": [{"job": "red"}, {"job": "green"}, {"job": "blue"}], "spots": {}}
+    beat = {"on": True, "low": 20, "high": 90, "bar": False, "areas": []}
+    link._handle("sync", dict(payload, version="10.1", groups=[grp], beat=beat,
+                              test={"zone": "gabc", "id": "t1", "secondsLeft": 20},
+                              aiming={"zone": "gabc", "light": -1, "pan": 0.2, "tilt": 0.3, "secondsLeft": 60}), None)
+    gz = next(z for z in cfg["zones"] if z["id"] == "gabc")
+    assert gz["source"] == "booking" and gz["layout"] == "RGB" and gz["subnet"] == 3 and gz["start_channel"] == 10
+    assert gz["flip_x"] and gz["look"]["mode"] == "off" and gz["cols"] == 3
+    assert eng.remote_test["zone"] == "gabc" and eng.remote_test["until"] == clock[0] + 20
+    assert eng.remote_aim["pan"] == 0.2 and eng.beat == beat
+    st = link.status()
+    assert st["beat"] == {"heard": False, "bpm": 0, "deck": 0} and any(z["id"] == "gabc" for z in st["zones"])
+    eng.set_look(cfg["zones"].index(gz), {"mode": "solid", "color": "#00ff00"})
+    link._handle("sync", dict(payload, version="11.1", groups=[dict(grp, count=4, name="Pars 2")], beat=beat), None)
+    gz = next(z for z in cfg["zones"] if z["id"] == "gabc")
+    assert gz["cols"] == 4 and gz["name"] == "Pars 2" and gz["look"]["color"] == "#00ff00", "a change keeps the look"
+    assert eng.remote_test is None and eng.remote_aim is None
+    link._handle("sync", dict(payload, version="12.1", groups=[]), None)
+    assert [z["id"] for z in cfg["zones"]] == ["arr", "bar"]
+    eng.clock = time.time
 
     # a restart comes back from the saved state; an unknown key unpairs
     link2 = Link(cfg, eng, now=lambda: clock[0])

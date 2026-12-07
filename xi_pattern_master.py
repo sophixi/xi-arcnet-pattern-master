@@ -81,6 +81,7 @@ class App:
             core.save_config(self.cfg, CONFIG_PATH)
         os.makedirs(self.media_dir(), exist_ok=True)
         self.engine = core.Engine(self.cfg, HERE)
+        self.engine.listen_for_beats()
         self.link = xi_link.Link(self.cfg, self.engine, app_version=xi_update.BUILD_SHA[:12])
         self.link.on_change = self.on_link_change
         self.sel = 0 if self.cfg["zones"] else -1
@@ -465,8 +466,18 @@ class App:
         self.pair_code_label.pack(anchor="w")
         self.link_status = ttk.Label(lk, text="", foreground="#555", wraplength=320, justify="left")
         self.link_status.pack(anchor="w")
+        bt = ttk.LabelFrame(f, text="Beat sync (DJ booth, Pro DJ Link)", padding=6)
+        bt.grid(row=n + 7, column=0, columnspan=2, sticky="we", pady=(14, 0))
+        brow2 = ttk.Frame(bt)
+        brow2.pack(fill="x")
+        ttk.Label(brow2, text="Nudge (ms, + = later)").pack(side="left")
+        self.v_nudge = tk.IntVar(value=self.cfg["beat_nudge_ms"])
+        ttk.Spinbox(brow2, from_=-300, to=300, increment=10, width=6, textvariable=self.v_nudge,
+                    command=lambda: self.set_global("beat_nudge_ms", int(self.v_nudge.get()))).pack(side="left", padx=4)
+        self.beat_status = ttk.Label(bt, text="", foreground="#555", wraplength=320, justify="left")
+        self.beat_status.pack(anchor="w")
         up = ttk.LabelFrame(f, text="Updates", padding=6)
-        up.grid(row=n + 7, column=0, columnspan=2, sticky="we", pady=(14, 0))
+        up.grid(row=n + 8, column=0, columnspan=2, sticky="we", pady=(14, 0))
         ttk.Label(up, text=f"Version: {xi_update.version_text()}").pack(anchor="w")
         row = ttk.Frame(up)
         row.pack(fill="x", pady=(4, 0))
@@ -812,6 +823,9 @@ class App:
     def on_link_change(self):
         """XI Booking changed scenes, looks or dimmers: bring the screens up to date."""
         self.v_master.set(self.cfg["master_level"])
+        if self.sel >= len(self.cfg["zones"]):
+            self.sel = len(self.cfg["zones"]) - 1
+        self.refresh_zone_list()
         self._area_keys = None
         self.refresh_areas()
         self.refresh_scenes()
@@ -828,6 +842,11 @@ class App:
         code = lk.pair_code
         self.pair_code_label.configure(text=f"{code[:3]} {code[3:]}" if code else "")
         self.link_status.configure(text=lk.message or lk.summary())
+        eng = self.engine
+        bs = eng.beat_tracker.status()
+        heard = f"Hearing deck {bs['deck']} at {bs['bpm']:g} BPM" if bs["heard"] else "Not hearing the DJ booth"
+        problem = eng.beat_listener.problem if eng.beat_listener else ""
+        self.beat_status.configure(text=f"{'ON' if eng.beat['on'] else 'Off'} · {heard}{(chr(10) + problem) if problem else ''}")
         self.connect_btn.configure(text="Connect again" if lk.state == "paired" else
                                    ("Cancel" if lk.state == "pairing" else "Connect"))
         self.unpair_btn.configure(state="normal" if lk.state == "paired" else "disabled")
@@ -867,7 +886,8 @@ class App:
         u = core.zone_universes(z)
         rng = core.fmt_port(u[0]) + (f"–{core.fmt_port(u[-1])}" if len(u) > 1 else "")
         warn = "  ⚠" if core.zone_problems(z) else ""
-        return f"{'●' if z['enabled'] else '○'} {i + 1}. {z['name']}  [{z['ip']} {rng}]{warn}"
+        src = "  (from XI Booking)" if z.get("source") == "booking" else ""
+        return f"{'●' if z['enabled'] else '○'} {i + 1}. {z['name']}  [{z['ip']} {rng}]{warn}{src}"
 
     def refresh_zone_list(self):
         self.zone_list.delete(0, "end")

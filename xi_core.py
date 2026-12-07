@@ -23,6 +23,7 @@ import uuid
 import cv2
 import numpy as np
 
+import xi_beat
 import xi_patterns
 
 PATTERN_PREFIX = "pattern:"
@@ -60,7 +61,24 @@ DEFAULT_LOOK = {
     "media": "",                 # file name inside the media folder; still pictures: speed 0 = still, more = scroll
     "pixels": "",                # mode "draw": rows of digits 0-9 joined by "/" (made on Lighting → Live)
     "text": "",                  # the words the drawing was made from (shown only)
+    "aim": "",                   # moving heads: a spot name, or 2-4 joined by "|" to sweep between ("" = Parked)
+    "sweep": 0,                  # 0 hold the first spot, 1 slow, 2 very slow
+    "haze": 0,                   # hazers: 0 off, 1 low, 2 medium, 3 high
+    "switch": "keep",            # relay channels: "on", "off", "keep"
 }
+
+# Channel jobs (XI Booking's src/lib/lighting-fixtures.ts CHANNEL_JOBS). Zones made from XI Booking's light groups
+# carry a list of channels, each with a job and (for held channels) a value, instead of layout letters.
+CHANNEL_JOBS = ["red", "green", "blue", "white", "amber", "uv", "lime", "dimmer", "shutter", "pan", "panFine",
+                "tilt", "tiltFine", "speed", "haze", "fan", "relay", "fixed"]
+VALUE_JOBS = {"shutter", "speed", "fixed"}
+MIX_JOBS = {"red", "green", "blue", "amber", "lime"}
+JOB_LETTER = {"red": "R", "green": "G", "blue": "B", "white": "W", "amber": "A", "dimmer": "L", "uv": "L"}
+HAZE_VALUES = [0, 80, 160, 255]
+SWEEP_LEG_SECONDS = {1: 20.0, 2: 40.0}   # seconds to move from one spot to the next
+PARKED = "Parked"
+DEFAULT_AIM = (0.5, 0.0)
+TEST_STEP_SECONDS = 0.6
 
 DEFAULT_ZONE = {
     "name": "New zone",
@@ -82,6 +100,9 @@ DEFAULT_ZONE = {
     "id": "",                    # fixed id so scenes survive renames (made on first load)
     "area": "",                  # e.g. "Bar": groups zones on the Areas tab and in XI Booking
     "look": DEFAULT_LOOK,
+    "channels": [],              # XI Booking light groups: [{"job", "value"}] per light (replaces layout)
+    "spots": {},                 # moving heads: spot name -> [[pan, tilt] per light], 0-1
+    "source": "",                # "booking": made from an XI Booking group (it adds, changes and removes it)
 }
 
 DEFAULT_CONFIG = {
@@ -116,6 +137,7 @@ DEFAULT_CONFIG = {
     "link_cache": {},            # the last state XI Booking sent, so a restart offline comes back the same
     "link_claim": 0,             # the last "Take back control" seen
     "scenes_sent": False,        # local scenes offered to XI Booking once after pairing
+    "beat_nudge_ms": 0,          # beat sync: move the pulse later (+) or earlier (-) to line up with the room
     "zones": [
         dict(DEFAULT_ZONE, name="Main Array", ip="2.0.0.200", net=0, subnet=3, universe=0,
              start_channel=1, cols=35, rows=12, layout="L", row_per_universe=True),
@@ -170,6 +192,39 @@ def normalize_look(look):
     out["media"] = os.path.basename(str(out["media"] or ""))
     out["pixels"] = normalize_pixels(out["pixels"])
     out["text"] = "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in str(out["text"] or ""))[:120]
+    out["aim"] = "|".join([a.strip()[:30] for a in str(out["aim"] or "").split("|") if a.strip()][:4])
+    try:
+        out["sweep"] = int(clamp(round(float(out["sweep"])), 0, 2))
+        out["haze"] = int(clamp(round(float(out["haze"])), 0, 3))
+    except (TypeError, ValueError):
+        out["sweep"], out["haze"] = 0, 0
+    out["switch"] = out["switch"] if out["switch"] in ("on", "off") else "keep"
+    return out
+
+
+def normalize_channels(chs):
+    out = []
+    for c in (chs if isinstance(chs, list) else [])[:64]:
+        c = c if isinstance(c, dict) else {}
+        job = c.get("job") if c.get("job") in CHANNEL_JOBS else "fixed"
+        try:
+            value = int(clamp(round(float(c.get("value", 0) or 0)), 0, 255)) if job in VALUE_JOBS else 0
+        except (TypeError, ValueError):
+            value = 0
+        out.append({"job": job, "value": value})
+    return out
+
+
+def normalize_spots(spots):
+    out = {}
+    for name, aims in (spots if isinstance(spots, dict) else {}).items():
+        lst = []
+        for a in (aims if isinstance(aims, list) else [])[:512]:
+            try:
+                lst.append([clamp(float(a[0]), 0.0, 1.0), clamp(float(a[1]), 0.0, 1.0)])
+            except (TypeError, ValueError, IndexError):
+                lst.append(list(DEFAULT_AIM))
+        out[str(name)[:30]] = lst
     return out
 
 
@@ -243,6 +298,7 @@ def normalize_scene(sc):
         "fade": fade,
         "looks": {str(k): normalize_look(v) for k, v in looks.items()},
         "renter_ok": bool(sc.get("renter_ok", False)),
+        "beat": xi_beat.normalize_beat(sc["beat"]) if isinstance(sc.get("beat"), dict) else None,
     }
 
 
@@ -284,6 +340,12 @@ def normalize_zone(z):
     out["id"] = str(out["id"] or "").strip() or new_id()
     out["area"] = str(out["area"] or "").strip()[:40]
     out["look"] = normalize_look(out["look"])
+    out["channels"] = normalize_channels(out["channels"])
+    out["spots"] = normalize_spots(out["spots"])
+    out["source"] = "booking" if out["source"] == "booking" else ""
+    if out["channels"]:
+        out["layout"] = "".join(JOB_LETTER.get(c["job"], "0") for c in out["channels"])
+        out["rows"], out["row_per_universe"], out["serpentine"], out["flip_y"] = 1, False, False, False
     return out
 
 
@@ -291,7 +353,7 @@ def zone_problems(z):
     """Human-readable errors for a zone that would not fit DMX limits."""
     probs = []
     n = len(z["layout"])
-    if z["row_per_universe"]:
+    if z["row_per_universe"] or z.get("channels"):
         if z["start_channel"] - 1 + z["cols"] * n > 512:
             probs.append(f"{z['cols']} px x {n} ch from ch {z['start_channel']} overflows 512 in a row")
     if not z["ip"]:
@@ -344,6 +406,10 @@ def normalize_config(c):
     out["link_cache"] = out["link_cache"] if isinstance(out["link_cache"], dict) else {}
     out["link_claim"] = int(out["link_claim"] or 0)
     out["scenes_sent"] = bool(out["scenes_sent"])
+    try:
+        out["beat_nudge_ms"] = int(clamp(round(float(out["beat_nudge_ms"])), -300, 300))
+    except (TypeError, ValueError):
+        out["beat_nudge_ms"] = 0
     seen = set()
     for z in out["zones"]:  # duplicated ids (copied zones) get a new one
         if z["id"] in seen:
@@ -771,6 +837,60 @@ def encode_pixels(grid_bgr, layout, lut):
     return np.clip(np.stack(chans, axis=2), 0, 255).astype(np.uint8)
 
 
+def encode_jobs(grid_bgr, channels, lut, aims, haze, relay):
+    """1 x lights x 3 BGR -> 1 x lights x len(channels) bytes, each channel driven by its job.
+
+    Colour lights mix the colour (white taken out when there's a white channel) and hold any dimmer at full;
+    lights with no colour mix put the brightness on the dimmer (or on white/UV when there's no dimmer).
+    Pan/tilt come from `aims` (pan, tilt per light, 0-1), haze and fan from `haze` 0-3, relays from `relay`.
+    Shutter, move speed and anything else are held at the value XI Booking gave them."""
+    g = lut[grid_bgr]
+    b, gg, r = g[..., 0].astype(np.int16), g[..., 1].astype(np.int16), g[..., 2].astype(np.int16)
+    lum = cv2.cvtColor(np.ascontiguousarray(g), cv2.COLOR_BGR2GRAY).astype(np.int16)
+    jobs = {c["job"] for c in channels}
+    mix = bool(jobs & MIX_JOBS)
+    has_w = "white" in jobs
+    w = np.minimum(np.minimum(r, gg), b) if mix and has_w else None
+    shape = r.shape
+    full = np.full(shape, 255, np.int16)
+    zero = np.zeros(shape, np.int16)
+    pan = np.array([a[0] for a in aims], np.float64).reshape(shape) if aims else np.full(shape, DEFAULT_AIM[0])
+    tilt = np.array([a[1] for a in aims], np.float64).reshape(shape) if aims else np.full(shape, DEFAULT_AIM[1])
+    pan16 = np.clip(np.round(pan * 65535), 0, 65535).astype(np.int32)
+    tilt16 = np.clip(np.round(tilt * 65535), 0, 65535).astype(np.int32)
+    chans = []
+    for c in channels:
+        job = c["job"]
+        if job in ("red", "green", "blue"):
+            v = {"red": r, "green": gg, "blue": b}[job]
+            chans.append(v - w if w is not None else v)
+        elif job == "white":
+            chans.append(w if w is not None else (full if "dimmer" in jobs else lum))
+        elif job == "amber":
+            chans.append(np.minimum(r, gg * 2) // 2 + np.minimum(r, gg) // 2 if mix else zero)
+        elif job == "uv":
+            chans.append(zero if mix else (full if "dimmer" in jobs else lum))
+        elif job == "lime":
+            chans.append(zero)
+        elif job == "dimmer":
+            chans.append(full if mix else lum)
+        elif job == "pan":
+            chans.append((pan16 >> 8).astype(np.int16))
+        elif job == "panFine":
+            chans.append((pan16 & 255).astype(np.int16))
+        elif job == "tilt":
+            chans.append((tilt16 >> 8).astype(np.int16))
+        elif job == "tiltFine":
+            chans.append((tilt16 & 255).astype(np.int16))
+        elif job in ("haze", "fan"):
+            chans.append(np.full(shape, HAZE_VALUES[int(clamp(haze, 0, 3))], np.int16))
+        elif job == "relay":
+            chans.append(full if relay else zero)
+        else:  # shutter (held open), move speed, anything else: the profile's value
+            chans.append(np.full(shape, c["value"], np.int16))
+    return np.clip(np.stack(chans, axis=2), 0, 255).astype(np.uint8)
+
+
 def zone_patch(z, enc):
     """Yield (port_address, start_index0, bytes) writes for a zone's encoded pixels."""
     rows, cols, n = enc.shape
@@ -853,9 +973,72 @@ class Engine:
         self.zone_src = {}        # (zone id, slot) -> (key, pattern or media source)
         self.fades = {}           # zone id -> {"from": look, "t": seconds done, "dur": seconds}
         self.nodes = NodeWatcher()
+        self.clock = time.time    # wall clock for XI Booking's Test and aim pad (seconds)
+        self.remote_test = None   # {"zone", "id", "start", "until"}: Lights → Test on XI Booking
+        self.remote_aim = None    # {"zone", "light", "pan", "tilt", "until"}: the aim pad on XI Booking
+        self.relay_state = {}     # zone id -> last on/off, so "keep" holds it
+        self.sweep_t = {}         # zone id -> seconds into a sweep between spots
+        self.beat = dict(xi_beat.DEFAULT_BEAT)
+        self.beat_tracker = xi_beat.BeatTracker()
+        self.beat_listener = None
         self.rescan()
         if cfg.get("last_played") in self.playlist:
             self.load(self.playlist.index(cfg["last_played"]))
+
+    def listen_for_beats(self):
+        """Start hearing the DJ booth (the app does this; the self-test doesn't)."""
+        if self.beat_listener is None:
+            self.beat_listener = xi_beat.BeatListener(self.beat_tracker)
+
+    def beat_factor(self, z):
+        """Brightness factor for beat sync (1 when off or the zone's area isn't in it)."""
+        b = self.beat
+        if not b["on"] or (b["areas"] and z["area"] not in b["areas"]):
+            return 1.0
+        self.beat_tracker.nudge = self.cfg.get("beat_nudge_ms", 0) / 1000.0
+        return xi_beat.beat_level(b, self.beat_tracker.phase(b["bar"]))
+
+    def aims_for(self, z, look, dt):
+        """Pan and tilt (0-1) per light of a moving-head zone: the aim pad, else the look's spot or sweep, else Parked."""
+        n = z["cols"]
+        spots = z.get("spots") or {}
+
+        def spot(name):
+            a = spots.get(name) or spots.get(PARKED) or []
+            return [tuple(a[min(i, len(a) - 1)]) if a else DEFAULT_AIM for i in range(n)]
+
+        names = [x for x in look["aim"].split("|") if x in spots] if look["aim"] else []
+        if len(names) >= 2 and look["sweep"] in SWEEP_LEG_SECONDS:
+            leg = SWEEP_LEG_SECONDS[look["sweep"]]
+            t = self.sweep_t.get(z["id"], 0.0) + dt
+            self.sweep_t[z["id"]] = t % (leg * len(names))
+            k = int(t // leg) % len(names)
+            f = (1 - np.cos(np.pi * ((t % leg) / leg))) / 2  # ease in and out
+            a, b = spot(names[k]), spot(names[(k + 1) % len(names)])
+            aims = [(a[i][0] + (b[i][0] - a[i][0]) * f, a[i][1] + (b[i][1] - a[i][1]) * f) for i in range(n)]
+        else:
+            aims = spot(names[0] if names else PARKED)
+        ra = self.remote_aim
+        if ra and ra["zone"] == z["id"] and self.clock() < ra["until"]:
+            for i in range(n):
+                if ra["light"] < 0 or ra["light"] == i:
+                    aims[i] = (ra["pan"], ra["tilt"])
+        return aims
+
+    def test_grid_for(self, z):
+        """Lights → Test: each light white in turn, then all white; None when no test is running for this zone."""
+        rt = self.remote_test
+        now = self.clock()
+        if not rt or rt["zone"] != z["id"] or now >= rt["until"]:
+            return None
+        n = z["cols"]
+        grid = np.zeros((1, n, 3), np.uint8)
+        step = int((now - rt["start"]) // TEST_STEP_SECONDS)
+        if step < n:
+            grid[0, step] = 255  # light 1 first; a reversed chain is flipped on the way out (zone_patch)
+        else:
+            grid[:] = 255
+        return grid
 
     # media
     def media_dir(self):
@@ -991,6 +1174,8 @@ class Engine:
         for i, z in enumerate(self.cfg["zones"]):
             if z["id"] in sc["looks"]:
                 self.set_look(i, sc["looks"][z["id"]], f)
+        if sc.get("beat"):
+            self.beat = dict(sc["beat"])
         self.cfg["current_scene"] = sc["id"]
         return True
 
@@ -1024,6 +1209,7 @@ class Engine:
                 prev = self.render_look(z, fd["from"], "old", dt).astype(np.float32)
                 grid = (prev + (grid.astype(np.float32) - prev) * k + 0.5).astype(np.uint8)
         level = z["brightness"] * self.cfg["master_level"] * self.cfg["area_levels"].get(z["area"], 1.0)
+        level *= self.beat_factor(z)
         if level < 1.0:
             grid = (grid.astype(np.float32) * level).astype(np.uint8)
         return grid
@@ -1073,16 +1259,30 @@ class Engine:
                 self.zone_grids.append(None)
                 continue
             i = len(self.zone_grids)
+            step = 0.0 if self.paused else dt
+            remote = self.test_grid_for(z) if z["channels"] else None
+            aiming = bool(self.remote_aim and self.remote_aim["zone"] == z["id"] and self.clock() < self.remote_aim["until"])
             if self.test_mode or self.test_zone == i:
                 grid, self.test_label = test_grid(z["rows"], z["cols"], self.test_t)
+            elif remote is not None:
+                grid = remote
+            elif aiming:
+                grid = np.full((1, z["cols"], 3), 255, np.uint8)  # beams on so people can see where they point
             else:
-                grid = self.zone_output(i, z, 0.0 if self.paused else dt)
+                grid = self.zone_output(i, z, step)
             if self.blackout:
                 grid = np.zeros_like(grid)
             self.zone_grids.append(grid)
             if zone_problems(z):
                 continue
-            enc = encode_pixels(grid, z["layout"], lut)
+            if z["channels"]:
+                look = z["look"]
+                if look["switch"] in ("on", "off"):
+                    self.relay_state[z["id"]] = look["switch"] == "on"
+                enc = encode_jobs(grid, z["channels"], lut, self.aims_for(z, look, step), look["haze"] if look["mode"] != "off" else 0,
+                                  self.relay_state.get(z["id"], False))
+            else:
+                enc = encode_pixels(grid, z["layout"], lut)
             if self.blackout:
                 enc = np.zeros_like(enc)  # includes fixed D channels
             for addr, start, data in zone_patch(z, enc):
@@ -1224,6 +1424,82 @@ def core_selftest():
     assert all(g is None or int(g.max()) == 0 for g in eng.zone_grids)
     eng.blackout = False
 
+    # light groups from XI Booking: channels driven by their job
+    par = zone(name="Pars", area="VIP", cols=2, channels=[{"job": "dimmer"}, {"job": "red"}, {"job": "green"},
+                                                           {"job": "blue"}, {"job": "shutter", "value": 12}], universe=3)
+    assert par["layout"] == "LRGB0" and par["rows"] == 1 and not is_white_only(par["layout"])
+    head = zone(name="Heads", area="VIP", cols=2, universe=4, source="booking",
+                channels=[{"job": "pan"}, {"job": "panFine"}, {"job": "tilt"}, {"job": "dimmer"}, {"job": "fixed", "value": 7}],
+                spots={"Parked": [[0.5, 0.0]], "Ball": [[0.25, 0.5], [0.75, 0.5]], "Floor": [[0.5, 1.0]]})
+    haze = zone(name="Hazer", area="VIP", cols=1, universe=5, channels=[{"job": "haze"}, {"job": "fan"}])
+    relay = zone(name="Fans", area="Mezz", cols=1, universe=6, channels=[{"job": "relay"}])
+    cfg["zones"] += [par, head, haze, relay]
+    ip_, ih, iz, ir = (len(cfg["zones"]) - k for k in (4, 3, 2, 1))
+    eng.set_look(ip_, {"mode": "solid", "color": "#ff0000"})
+    eng.set_look(ih, {"mode": "solid", "color": "#ffffff", "aim": "Ball"})
+    eng.set_look(iz, {"mode": "solid", "haze": 2})
+    eng.set_look(ir, {"mode": "off", "switch": "on"})
+    eng.tick(0.05)
+    enc = encode_jobs(eng.zone_grids[ip_], par["channels"], eng.lut(), None, 0, False)
+    assert list(enc[0, 0]) == [255, 255, 0, 0, 12], list(enc[0, 0])
+    aims = eng.aims_for(head, head["look"], 0)
+    assert aims == [(0.25, 0.5), (0.75, 0.5)], aims
+    enc = encode_jobs(eng.zone_grids[ih], head["channels"], eng.lut(), aims, 0, False)
+    assert list(enc[0, 0]) == [64, 0, 128, 255, 7] and list(enc[0, 1]) == [191, 255, 128, 255, 7], enc.tolist()
+    eng.set_look(ih, {"mode": "solid", "aim": "Ball|Floor", "sweep": 1})
+    a0 = eng.aims_for(head, head["look"], 10.0)
+    assert abs(a0[0][1] - 0.75) < 1e-6, a0  # half way from Ball (0.5) to Floor (1.0)
+    eng.set_look(ih, {"mode": "solid", "aim": ""})
+    assert eng.aims_for(head, head["look"], 0) == [(0.5, 0.0), (0.5, 0.0)], "no spot = Parked"
+    assert list(encode_jobs(eng.zone_grids[iz], haze["channels"], eng.lut(), None, 2, False)[0, 0]) == [160, 160]
+    assert list(encode_jobs(eng.zone_grids[ir], relay["channels"], eng.lut(), None, 0, True)[0, 0]) == [255]
+    assert eng.relay_state[relay["id"]] is True
+    eng.set_look(ir, {"mode": "off", "switch": "keep"})
+    eng.tick(0.05)
+    assert eng.relay_state[relay["id"]] is True, "keep holds the last on/off"
+    # Test from XI Booking: light 1, then light 2, then all
+    clock = [1000.0]
+    eng.clock = lambda: clock[0]
+    eng.remote_test = {"zone": par["id"], "id": "t", "start": 1000.0, "until": 1010.0}
+    eng.tick(0.05)
+    assert [int(v.max()) for v in eng.zone_grids[ip_][0]] == [255, 0]
+    clock[0] = 1000.7
+    eng.tick(0.05)
+    assert [int(v.max()) for v in eng.zone_grids[ip_][0]] == [0, 255]
+    clock[0] = 1002.0
+    eng.tick(0.05)
+    assert int(eng.zone_grids[ip_].min()) == 255
+    clock[0] = 1011.0
+    eng.tick(0.05)
+    assert tuple(eng.zone_grids[ip_][0, 0]) == (0, 0, 255), "test over: back to the look"
+    # the aim pad: heads lit white and pointing where the finger is
+    eng.remote_aim = {"zone": head["id"], "light": 1, "pan": 1.0, "tilt": 0.0, "until": 1020.0}
+    eng.tick(0.05)
+    assert int(eng.zone_grids[ih].min()) == 255 and eng.aims_for(head, head["look"], 0)[1] == (1.0, 0.0)
+    eng.remote_aim = None
+    # beat sync: clamps brightness between low and high, only in its areas
+    t0 = [500.0]
+    eng.beat_tracker = xi_beat.BeatTracker(clock=lambda: t0[0])
+    eng.beat = xi_beat.normalize_beat({"on": True, "low": 30, "high": 80, "areas": ["VIP"]})
+    eng.set_look(ip_, {"mode": "solid", "color": "#ffffff"})
+    eng.tick(0.05)
+    assert int(eng.zone_grids[ip_][0, 0, 0]) == 204, "no beat yet: steady at Highest (80%)"
+    eng.beat_tracker.feed(xi_beat.beat_packet(device=1, bpm=120))
+    eng.tick(0.05)
+    assert int(eng.zone_grids[ip_][0, 0, 0]) == 204, "on the beat: Highest"
+    t0[0] += 0.4
+    eng.tick(0.05)
+    assert int(eng.zone_grids[ip_][0, 0, 0]) == 76, "after the fade: Lowest (30%)"
+    assert eng.beat_factor(relay) == 1.0, "areas not in beat sync don't pulse"
+    eng.beat = dict(xi_beat.DEFAULT_BEAT)
+    sc = normalize_scene({"name": "Club", "looks": {}, "beat": {"on": True, "low": 40}})
+    cfg["scenes"].append(sc)
+    eng.apply_scene(sc["id"])
+    assert eng.beat["on"] and eng.beat["low"] == 40, "a scene can turn beat sync on"
+    assert normalize_scene({"name": "x"})["beat"] is None
+    del cfg["zones"][-4:]
+    eng.clock = time.time
+
     # box health
     w = NodeWatcher(port=0)
     assert w.ok
@@ -1241,6 +1517,7 @@ def core_selftest():
     assert w.status("127.0.0.1", now=121.0) == "answering"
     assert w.status("127.0.0.1", now=150.0) == "not answering"
     w.close()
+    xi_beat.beat_selftest()
     print("core selftest ok")
 
 
