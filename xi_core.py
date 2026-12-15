@@ -127,6 +127,7 @@ DEFAULT_CONFIG = {
     "auto_update": True,         # exe builds: check GitHub daily and install new releases
     "update_hour": 8,            # local hour of the daily check
     "last_update_check": "",     # YYYY-MM-DD of the last successful daily check
+    "update_check_done": "",     # id of the last "Check for update" request from XI Booking that was handled
     "master_level": 1.0,         # output dimmer on every zone (after the look)
     "area_levels": {},           # area name -> 0-1 dimmer
     "scenes": [],                # [{id, name, fade, looks: {zone id: look}, renter_ok}]
@@ -388,6 +389,7 @@ def normalize_config(c):
     out["update_hour"] = clamp(int(out["update_hour"]), 0, 23)
     out["last_played"] = str(out["last_played"])
     out["last_update_check"] = str(out["last_update_check"])
+    out["update_check_done"] = str(out.get("update_check_done", ""))[:60]
     out["contrast"] = clamp(float(out["contrast"]), 0.0, 3.0)
     out["hue"] = float(out["hue"]) % 360
     out["tint"] = clamp(float(out["tint"]), 0.0, 1.0)

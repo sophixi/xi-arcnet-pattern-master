@@ -495,7 +495,7 @@ class App:
         self.update_status = ttk.Label(up, text="", foreground="#555", wraplength=320, justify="left")
         self.update_status.pack(anchor="w", pady=(4, 0))
         if not xi_update.can_self_update():
-            self.update_status.configure(text="Auto-install only works in the Windows .exe. "
+            self.set_update_status("Auto-install only works in the Windows .exe. "
                                               "Running from source: update with git pull.")
         f.columnconfigure(1, weight=1)
 
@@ -815,6 +815,9 @@ class App:
             self.link.fps = self.actual_fps
             if self.link.tick():
                 self.schedule_save()
+            req = self.link.update_request
+            if req and req != self.cfg["update_check_done"]:
+                self.remote_update_check(req)
             self.refresh_link_ui()
         except Exception as e:  # the link must never stop the lights
             self.status.configure(text=f"XI Booking link error: {e}")
@@ -1143,6 +1146,24 @@ class App:
             fg="#ff6b6b" if merging else "#ccc")
 
     # ------------------------------------------------------------ updates ---
+    def set_update_status(self, text):
+        """Show the update status here and report it to XI Booking (Lighting → Setup)."""
+        self.update_status.configure(text=text)
+        self.link.update_message = text
+        self.link.update_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        self.link._status_dirty = True
+
+    def remote_update_check(self, request_id):
+        """Someone pressed Check for update on XI Booking: same as the 8 AM check (installs if there's a new build)."""
+        self.cfg["update_check_done"] = request_id
+        self.save_now()  # so the request isn't run again after the update restarts the app
+        if self._upd_busy:
+            return
+        if not xi_update.can_self_update():
+            self.set_update_status("Asked from XI Booking, but updates only install in the Windows .exe.")
+            return
+        self.start_update_check(manual=False)
+
     def update_tick(self):
         """Every 30 s: run the daily check once the update hour has passed (catches up after a
         missed morning), retrying every 30 min if the PC was offline."""
@@ -1162,7 +1183,7 @@ class App:
         if self._upd_busy:
             return
         self._upd_busy = True
-        self.update_status.configure(text="Checking for updates…")
+        self.set_update_status("Checking for updates…")
         self.root.after(500, self.update_tick)
 
         def work():
@@ -1178,7 +1199,7 @@ class App:
         if kind == "error":
             self._upd_busy = False
             self._upd_retry_at = time.time() + 1800
-            self.update_status.configure(text=payload + "  (will retry in 30 min)" if not manual else payload)
+            self.set_update_status(payload + "  (will retry in 30 min)" if not manual else payload)
             return
         if kind == "checked":
             info = payload
@@ -1187,20 +1208,20 @@ class App:
             stamp = datetime.datetime.now().strftime("%H:%M")
             if not xi_update.is_newer(info):
                 self._upd_busy = False
-                self.update_status.configure(text=f"Up to date (checked {stamp}).")
+                self.set_update_status(f"Up to date (checked {stamp}).")
                 return
             if not xi_update.can_self_update():
                 self._upd_busy = False
-                self.update_status.configure(text=f"New version {info['sha'][:7]} available. "
+                self.set_update_status(f"New version {info['sha'][:7]} available. "
                                                   "Download it from the GitHub release page.")
                 return
             if manual and not messagebox.askyesno(
                     APP, f"Version {info['sha'][:7]} is available.\n\nDownload, test and install it now? "
                          "The app will restart and resume what's playing."):
                 self._upd_busy = False
-                self.update_status.configure(text=f"Update {info['sha'][:7]} available (not installed).")
+                self.set_update_status(f"Update {info['sha'][:7]} available (not installed).")
                 return
-            self.update_status.configure(text=f"Downloading and testing {info['sha'][:7]}…")
+            self.set_update_status(f"Downloading and testing {info['sha'][:7]}…")
 
             def work():
                 try:
@@ -1210,12 +1231,12 @@ class App:
             threading.Thread(target=work, daemon=True).start()
             return
         if kind == "verified":
-            self.update_status.configure(text="Installing update and restarting…")
+            self.set_update_status("Installing update and restarting…")
             try:
                 xi_update.install_and_restart(payload)
             except Exception as e:
                 self._upd_busy = False
-                self.update_status.configure(text=f"Update not installed: {e}")
+                self.set_update_status(f"Update not installed: {e}")
                 return
             self.quit()
 

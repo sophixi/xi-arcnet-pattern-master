@@ -125,6 +125,7 @@ Saving is debounced (600ms) and atomic (write to `.tmp`, then `os.replace`).
    - If they differ, it downloads the zip in a background thread, extracts the exe and **runs `--selftest` on the new exe**. If that fails, nothing is installed.
    - If it passes, `install_and_restart()` writes `apply_update.bat` and quits the app (which blacks out and saves config). The script waits for both PIDs, because the one-file exe runs as a bootloader parent plus a child. It then copies the current exe to `XI Pattern Master.previous.exe`, copies the new one over it (retrying up to 30 times while the file is locked, then rolling back) and relaunches.
    - Manual **Check for updates now** asks before installing. The scheduled check installs on its own.
+   - **Check for update from XI Booking** (Dec 15): Lighting → Setup's button stores `lighting_state.update_check` {id, at}. The sync carries it as `updateCheck` for 24 h, and `xi_link` reads it in any mode (`Link.update_request`). `App.link_tick` runs `remote_update_check(id)` once per id: it saves `update_check_done` first, then runs the same unattended check as 8 AM. The status report sends `update: {checkId, message, at}`, so Setup shows "waiting for the PC", then whatever the updater said. All updater text goes through `App.set_update_status`.
    - Running from source (`BUILD_SHA == "dev"`) only reports that an update exists.
 3. The repo is **public**, so release downloads and API calls need no login.
 

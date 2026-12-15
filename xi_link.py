@@ -56,6 +56,9 @@ class Link:
     def __init__(self, cfg, engine, app_version="dev", now=time.time):
         self.cfg = cfg
         self.engine = engine
+        self.update_request = ""   # latest Check for update id from XI Booking
+        self.update_message = ""   # what the updater last said (shown on Lighting → Setup)
+        self.update_at = ""
         self.app_version = app_version
         self.now = now
         self.mode = "remote"           # or "local"
@@ -296,6 +299,9 @@ class Link:
             self._next_sync = t + max(1, float(res.get("pollSeconds", 10)))
             self.message = "Connected to XI Booking."
             if res.get("changed"):
+                uc = res.get("updateCheck")
+                # Check for update (Lighting → Setup): honoured in local mode too; the app runs it (App.link_tick)
+                self.update_request = str(uc.get("id", ""))[:60] if isinstance(uc, dict) else ""
                 self.version = str(res.get("version", ""))
                 self.payload = res
                 self.cfg["link_cache"] = res
@@ -464,6 +470,8 @@ class Link:
             "zones": zones,
             "media": [os.path.basename(p) for p in core.scan_media(eng.media_dir())][:300],
             "beat": eng.beat_tracker.status(),
+            "update": {"checkId": cfg.get("update_check_done", ""), "message": self.update_message[:200],
+                       "at": self.update_at},
         }
         if not cfg["scenes_sent"]:
             out["localScenes"] = [{"id": s["id"], "name": s["name"], "fadeSeconds": s["fade"], "renterOk": s["renter_ok"],
@@ -611,4 +619,14 @@ def link_selftest():
     assert link2.state == "paired" and link2.payload
     link2._handle("sync", {"unpaired": True}, None)
     assert link2.state == "off" and cfg["booking_token"] == ""
+    # Check for update from XI Booking: picked up from a sync in any mode, reported back in the status
+    link.mode = "local"
+    link._handle("sync", {"changed": True, "version": "u1", "updateCheck": {"id": "req-1", "at": "2026-12-15T22:00:00Z"}}, None)
+    assert link.update_request == "req-1", link.update_request
+    cfg["update_check_done"] = "req-1"
+    link.update_message = "Up to date (checked 14:20)."
+    up = link.status()["update"]
+    assert up["checkId"] == "req-1" and up["message"].startswith("Up to date"), up
+    link._handle("sync", {"changed": True, "version": "u2"}, None)
+    assert link.update_request == ""
     print("link selftest ok")
