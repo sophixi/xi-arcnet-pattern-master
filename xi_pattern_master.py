@@ -1113,7 +1113,13 @@ class App:
         self.fps_label.configure(text=f"actual {self.actual_fps:.0f}")
         boxes = [(ip, eng.nodes.status(ip)) for ip in eng.zone_ips()]
         quiet = [ip for ip, st in boxes if st == "not answering"]
-        if not eng.nodes.ok:
+        merging = eng.nodes.merging()
+        if merging:
+            where = "; ".join(f"{ip} on {', '.join(core.fmt_port(a) for a in addrs[:4])}{'…' if len(addrs) > 4 else ''}"
+                              for ip, addrs in merging.items())
+            box_txt = (f"⚠ TWO SENDERS: the box is mixing another Art-Net source in ({where}). "
+                       "Close Resolume or any other copy of XI Pattern Master; this causes flicker.")
+        elif not eng.nodes.ok:
             box_txt = "box health off (port 6454 busy)"
         elif quiet:
             box_txt = "NOT ANSWERING: " + ", ".join(quiet)
@@ -1125,13 +1131,16 @@ class App:
         scene_txt = f"   scene: {scene['name']}{' (changed)' if self.scene_changed() else ''}" if scene else ""
         if eng.test_zone is not None:
             flags.append(f"TESTING ZONE {eng.test_zone + 1}")
+        if eng.beat["on"]:
+            flags.append("BEAT SYNC" + (" (pulsing)" if eng.beat_tracker.heard() else " (no beat heard)"))
         self.zone_test_btn.configure(text="Stop testing" if eng.test_zone == self.sel else "Test this zone")
         self.status.configure(text=(
             f"▶ {eng.current_name()}{scene_txt}   {' '.join(flags)}\n"
             f"{live} zone(s) live · {eng.packets_last_frame} universes/frame · "
             f"{self.actual_fps:.0f}/{cfg['fps']} fps · "
             f"bri {cfg['brightness']:.2f} · contrast {cfg['contrast']:.2f}{' · grayscale' if cfg['grayscale'] else ''}\n"
-            f"{box_txt}{net_err}\n{self.link.summary()}"))
+            f"{box_txt}{net_err}\n{self.link.summary()}"),
+            fg="#ff6b6b" if merging else "#ccc")
 
     # ------------------------------------------------------------ updates ---
     def update_tick(self):
@@ -1271,11 +1280,46 @@ def selftest():
     print("selftest ok")
 
 
+def single_instance():
+    """Return a handle while this is the only copy running, or None if another copy is.
+    Windows: a named mutex (released automatically when the process exits, so the auto-updater's
+    relaunch works). Elsewhere: an exclusive localhost port."""
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateMutexW.restype = ctypes.c_void_p
+            h = k32.CreateMutexW(None, False, "Local\\XIPatternMaster")
+            if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+                return None
+            return h or True
+        except Exception:
+            return True
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 47391))
+        s.listen(1)
+        return s
+    except OSError:
+        s.close()
+        return None
+
+
 def main():
     if "--selftest" in sys.argv:
         selftest()
         return
     high_res_timer()
+    lock = single_instance()
+    if lock is None:
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showwarning(APP, "XI Pattern Master is already running.\n\nTwo copies sending to the lights at "
+                                    "once makes them flicker, so this one won't start. Use the window that's open "
+                                    "(check the taskbar), or close it first.")
+        root.destroy()
+        return
     root = tk.Tk()
     App(root)
     root.mainloop()

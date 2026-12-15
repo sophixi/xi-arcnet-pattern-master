@@ -135,3 +135,13 @@ Saving is debounced (600ms) and atomic (write to `.tmp`, then `os.replace`).
 - **Before pushing,** always run `python xi_pattern_master.py --selftest` (it also runs `core_selftest` and `link_selftest`). CI rebuilds and republishes the exe on every push to `main`, and the scheduled updater installs it at 8am. **Anything pushed to main reaches the venue PC the next morning.**
 - Commit as `sophixi <sophi@outland.club>`.
 - Don't run Resolume Arena and this app against the same node at the same time. Both send to 2.0.0.200.
+
+## Troubleshooting flicker (Dec 15)
+
+Reported: "lights are flickering and not smooth anymore". Findings:
+- **The engine output and frame timing are the same as the smooth Dec 2 build.** I replayed all smooth patterns at a fixed 60fps and compared every DMX value frame by frame. Both builds gave identical values, with no up-down flicker events and a steady frame interval (sd about 0.5ms). Don't "fix" the pattern maths.
+- **Most likely cause: two Art-Net senders** to 2.0.0.200, either Resolume or a second copy of this app. The node mixes them (HTP, or the latest packet wins), and the output flips between two pictures.
+  - The app now has a **single-instance guard** (`single_instance()`: a Windows named mutex `Local\XIPatternMaster`, or a localhost port 47391 elsewhere). It's released when the process exits, so the updater's relaunch still works.
+  - Box health now reads the **"merging" bit** (bit 3 of GoodOutputA) in the box's ArtPollReply (`parse_artpoll_merging`) and shows a red **TWO SENDERS** warning naming the universes.
+- **Beat sync** (when a scene or XI Booking turns it on) jumps the whole array to Highest on every beat and fades it to Lowest by design, which reads as flicker. The status line now shows **BEAT SYNC (pulsing)** whenever it's on.
+- If none of those apply: **hardware**. Suspect bad DMX cables between node outputs and dimmers (Ian was replacing broken ones), missing terminators, or cheap LED bulbs flickering at low dim levels. For the last one, raise gamma or brightness and see if it changes.

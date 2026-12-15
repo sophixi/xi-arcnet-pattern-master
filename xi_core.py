@@ -504,6 +504,20 @@ def parse_artpoll_reply(pkt):
     return ip, name
 
 
+def parse_artpoll_merging(pkt):
+    """Port addresses the box says it is MERGING (two or more Art-Net sources on one output), from an
+    ArtPollReply: NetSwitch @18, SubSwitch @19, NumPorts @173, PortTypes @174-177 (bit 7 = output),
+    GoodOutputA @182-185 (bit 3 = merging), SwOut @190-193. A box with many ports sends several replies."""
+    if len(pkt) < 194 or not pkt.startswith(b"Art-Net\x00") or struct.unpack("<H", pkt[8:10])[0] != 0x2100:
+        return []
+    net, sub = pkt[18] & 0x7F, pkt[19] & 0x0F
+    out = []
+    for i in range(min(4, pkt[173] or 4)):
+        if pkt[174 + i] & 0x80 and pkt[182 + i] & 0x08:
+            out.append((net << 8) | (sub << 4) | (pkt[190 + i] & 0x0F))
+    return out
+
+
 class NodeWatcher:
     """Asks each Art-Net box "are you there?" (ArtPoll) and records which ones answer.
 
@@ -516,6 +530,7 @@ class NodeWatcher:
         self.seen = {}        # ip -> (monotonic time, name)
         self.asked = {}       # ip -> first poll time with no answer since
         self.last_poll = -1e9
+        self.merge_seen = {}  # (ip, port address) -> last time the box said that output is merging
         try:
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -541,6 +556,8 @@ class NodeWatcher:
                 ip = got[0] if got[0] in ips else addr[0]
                 self.seen[ip] = (now, got[1])
                 self.asked.pop(ip, None)
+                for a in parse_artpoll_merging(pkt):
+                    self.merge_seen[(ip, a)] = now
         if now - self.last_poll >= POLL_EVERY:
             self.last_poll = now
             for ip in ips:
@@ -561,6 +578,15 @@ class NodeWatcher:
         if ip in self.asked and now - self.asked[ip] >= ANSWER_FRESH - POLL_EVERY:
             return "not answering"
         return "unknown"
+
+    def merging(self, now=None):
+        """{ip: [port addresses]} the boxes reported as merging two sources in the last poll or two."""
+        now = time.monotonic() if now is None else now
+        out = {}
+        for (ip, a), t in self.merge_seen.items():
+            if now - t <= POLL_EVERY * 2 + 1:
+                out.setdefault(ip, []).append(a)
+        return {ip: sorted(v) for ip, v in out.items()}
 
     def close(self):
         if self.ok:
@@ -1516,6 +1542,19 @@ def core_selftest():
     w.tick(["127.0.0.1"], now=121.0)
     assert w.status("127.0.0.1", now=121.0) == "answering"
     assert w.status("127.0.0.1", now=150.0) == "not answering"
+    # a box saying it is merging two sources (Resolume or a second copy of this app) is reported
+    rep = bytearray(reply.ljust(239, b"\x00"))
+    rep[18], rep[19], rep[173] = 0, 3, 4
+    rep[174:178] = bytes([0x80] * 4)
+    rep[182:186] = bytes([0x80, 0x88, 0x80, 0x88])  # outputs 2 and 4 merging
+    rep[190:194] = bytes([0, 1, 2, 3])
+    assert parse_artpoll_merging(bytes(rep)) == [0x31, 0x33], parse_artpoll_merging(bytes(rep))
+    tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    tx.sendto(bytes(rep), ("127.0.0.1", w.sock.getsockname()[1]))
+    tx.close()
+    time.sleep(0.05)
+    w.tick(["127.0.0.1"], now=200.0)
+    assert w.merging(now=200.0) == {"127.0.0.1": [0x31, 0x33]} and w.merging(now=260.0) == {}
     w.close()
     xi_beat.beat_selftest()
     print("core selftest ok")
