@@ -57,16 +57,19 @@ jobs:
           name: XI-Pattern-Master-Windows
           path: XI-Pattern-Master-Windows.zip
 
-      - name: Remove previous "latest" release
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release delete latest --yes --cleanup-tag
-
       - name: Publish "latest" release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # Replace the "latest" release. GitHub's API sometimes answers 500 for a moment, so try a few times:
+          # a failed publish leaves the venue PC on the previous build (it never breaks it).
           $notes = "Built from commit ${{ github.sha }}. Unzip, put videos/images in the media folder, run 'XI Pattern Master.exe'. No Python needed."
-          gh release create latest XI-Pattern-Master-Windows.zip --title "XI Pattern Master (latest build)" --notes $notes --target ${{ github.sha }}
+          for ($i = 1; $i -le 4; $i++) {
+            gh release delete latest --yes --cleanup-tag 2>$null
+            gh release create latest XI-Pattern-Master-Windows.zip --title "XI Pattern Master (latest build)" --notes $notes --target ${{ github.sha }}
+            if ($LASTEXITCODE -eq 0) { Write-Host "published on try $i"; exit 0 }
+            Write-Host "publish try $i failed; waiting before the next"
+            Start-Sleep -Seconds (15 * $i)
+          }
+          exit 1
