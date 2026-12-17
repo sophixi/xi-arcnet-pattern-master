@@ -392,7 +392,14 @@ class Link:
         if isinstance(t, dict) and t.get("zone"):
             if not eng.remote_test or eng.remote_test.get("id") != t.get("id"):
                 now = eng.clock()
-                eng.remote_test = {"zone": t["zone"], "id": t.get("id"), "start": now, "until": now + float(t.get("secondsLeft", 0))}
+
+                def opt_int(v):
+                    try:
+                        return int(v) if v is not None and int(v) >= 0 else None
+                    except (TypeError, ValueError):
+                        return None
+                eng.remote_test = {"zone": t["zone"], "id": t.get("id"), "start": now, "until": now + float(t.get("secondsLeft", 0)),
+                                   "light": opt_int(t.get("light")), "channel": opt_int(t.get("channel"))}
         else:
             eng.remote_test = None
         a = p.get("aiming")
@@ -471,6 +478,8 @@ class Link:
             "sceneId": cfg["current_scene"],
             "blackout": bool(eng.blackout),
             "zones": zones,
+            # each box once: health, its own name, the universes its outputs are set to, two senders (Dec 17)
+            "boxes": [eng.nodes.box_report(ip) for ip in dict.fromkeys(z["ip"] for z in cfg["zones"] if z["enabled"] and z["ip"])][:32],
             "media": [os.path.basename(p) for p in core.scan_media(eng.media_dir())][:300],
             "beat": eng.beat_tracker.status(),
             "update": {"checkId": cfg.get("update_check_done", ""), "message": self.update_message[:200],
@@ -521,6 +530,7 @@ def link_selftest():
     # status report: zones with ids, areas and looks; local scenes offered once
     cfg["scenes"] = [core.normalize_scene({"id": "loc", "name": "House"})]
     st = link.status()
+
     assert [z["id"] for z in st["zones"]] == ["arr", "bar"] and st["zones"][0]["whiteOnly"] and st["localScenes"][0]["name"] == "House"
     link._handle("status", {"ok": True}, None)
     assert "localScenes" not in link.status()
@@ -605,8 +615,15 @@ def link_selftest():
     assert gz["source"] == "booking" and gz["layout"] == "RGB" and gz["subnet"] == 3 and gz["start_channel"] == 10
     assert gz["flip_x"] and gz["look"]["mode"] == "off" and gz["cols"] == 3
     assert eng.remote_test["zone"] == "gabc" and eng.remote_test["until"] == clock[0] + 20
+    assert eng.remote_test["light"] is None and eng.remote_test["channel"] is None, "plain Test: each light in turn"
     assert eng.remote_aim["pan"] == 0.2 and eng.beat == beat
+    # Find and check: blink light 2, then its 3rd channel alone (a new id each step)
+    link._handle("sync", dict(payload, version="10.2", groups=[grp], test={"zone": "gabc", "id": "t2", "secondsLeft": 120, "light": 1, "channel": None}), None)
+    assert (eng.remote_test["light"], eng.remote_test["channel"]) == (1, None)
+    link._handle("sync", dict(payload, version="10.3", groups=[grp], test={"zone": "gabc", "id": "t3", "secondsLeft": 120, "light": 1, "channel": 2}), None)
+    assert (eng.remote_test["light"], eng.remote_test["channel"]) == (1, 2)
     st = link.status()
+    assert isinstance(st["boxes"], list) and all({"ip", "health", "name", "outputs", "merging"} <= set(b) for b in st["boxes"]), st["boxes"]
     assert st["beat"] == {"heard": False, "bpm": 0, "deck": 0} and any(z["id"] == "gabc" for z in st["zones"])
     eng.set_look(cfg["zones"].index(gz), {"mode": "solid", "color": "#00ff00"})
     link._handle("sync", dict(payload, version="11.1", groups=[dict(grp, count=4, name="Pars 2")], beat=beat), None)

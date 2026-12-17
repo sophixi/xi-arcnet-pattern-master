@@ -526,6 +526,15 @@ def parse_artpoll_reply(pkt):
     return ip, name
 
 
+def parse_artpoll_outputs(pkt):
+    """Port addresses the box's DMX outputs are set to, from an ArtPollReply (same fields as below). A box set to
+    the wrong universe is the usual reason a run stays dark (Dec 17: Pknight CR011R single-universe boxes)."""
+    if len(pkt) < 194 or not pkt.startswith(b"Art-Net\x00") or struct.unpack("<H", pkt[8:10])[0] != 0x2100:
+        return []
+    net, sub = pkt[18] & 0x7F, pkt[19] & 0x0F
+    return [(net << 8) | (sub << 4) | (pkt[190 + i] & 0x0F) for i in range(min(4, pkt[173] or 4)) if pkt[174 + i] & 0x80]
+
+
 def parse_artpoll_merging(pkt):
     """Port addresses the box says it is MERGING (two or more Art-Net sources on one output), from an
     ArtPollReply: NetSwitch @18, SubSwitch @19, NumPorts @173, PortTypes @174-177 (bit 7 = output),
@@ -553,6 +562,7 @@ class NodeWatcher:
         self.asked = {}       # ip -> first poll time with no answer since
         self.last_poll = -1e9
         self.merge_seen = {}  # (ip, port address) -> last time the box said that output is merging
+        self.out_seen = {}    # (ip, port address) -> last time the box said one of its outputs is set to it
         try:
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -580,6 +590,8 @@ class NodeWatcher:
                 self.asked.pop(ip, None)
                 for a in parse_artpoll_merging(pkt):
                     self.merge_seen[(ip, a)] = now
+                for a in parse_artpoll_outputs(pkt):
+                    self.out_seen[(ip, a)] = now
         if now - self.last_poll >= POLL_EVERY:
             self.last_poll = now
             for ip in ips:
@@ -600,6 +612,19 @@ class NodeWatcher:
         if ip in self.asked and now - self.asked[ip] >= ANSWER_FRESH - POLL_EVERY:
             return "not answering"
         return "unknown"
+
+    def box_report(self, ip, now=None):
+        """What XI Booking's Lights page shows for a box: health, its own name, the universes its outputs are set to,
+        and any it is merging (two senders)."""
+        now = time.monotonic() if now is None else now
+        fresh = POLL_EVERY * 2 + 1
+        return {
+            "ip": ip,
+            "health": self.status(ip, now),
+            "name": (self.seen.get(ip) or (0, ""))[1][:18],
+            "outputs": sorted(fmt_port(a) for (i, a), t in self.out_seen.items() if i == ip and now - t <= fresh),
+            "merging": sorted(fmt_port(a) for (i, a), t in self.merge_seen.items() if i == ip and now - t <= fresh),
+        }
 
     def merging(self, now=None):
         """{ip: [port addresses]} the boxes reported as merging two sources in the last poll or two."""
@@ -1041,7 +1066,9 @@ class Engine:
         self.fades = {}           # zone id -> {"from": look, "t": seconds done, "dur": seconds}
         self.nodes = NodeWatcher()
         self.clock = time.time    # wall clock for XI Booking's Test and aim pad (seconds)
-        self.remote_test = None   # {"zone", "id", "start", "until"}: Lights → Test on XI Booking
+        # {"zone", "id", "start", "until", "light", "channel"}: Lights → Test on XI Booking. light None = each in turn
+        # (Test); light k = blink light k (Find and check, Dec 17); light k + channel c = only that channel at full.
+        self.remote_test = None
         self.remote_aim = None    # {"zone", "light", "pan", "tilt", "until"}: the aim pad on XI Booking
         self.relay_state = {}     # zone id -> last on/off, so "keep" holds it
         self.sweep_t = {}         # zone id -> seconds into a sweep between spots
@@ -1093,7 +1120,9 @@ class Engine:
         return aims
 
     def test_grid_for(self, z):
-        """Lights → Test: each light white in turn, then all white; None when no test is running for this zone."""
+        """Lights → Test: each light white in turn, then all white; None when no test is running for this zone.
+        Find and check: only light k, blinking twice a second (lights count left to right, as XI Booking lists them;
+        a reversed chain is flipped on the way out, so the right light blinks)."""
         rt = self.remote_test
         now = self.clock()
         if not rt or rt["zone"] != z["id"] or now >= rt["until"]:
@@ -1101,12 +1130,27 @@ class Engine:
         n = zone_lights(z)
         s = channel_sections(z["channels"])
         grid = np.zeros((1, z["cols"], 3), np.uint8)
+        k = rt.get("light")
+        if k is not None:
+            if 0 <= k < n and rt.get("channel") is None and (now - rt["start"]) % 0.5 < 0.3:
+                grid[0, k * s:(k + 1) * s] = 255
+            return grid
         step = int((now - rt["start"]) // TEST_STEP_SECONDS)
         if step < n:
             grid[0, step * s:(step + 1) * s] = 255  # light 1 first (all its sections); a reversed chain is flipped on the way out (zone_patch)
         else:
             grid[:] = 255
         return grid
+
+    def channel_check_for(self, z):
+        """Find and check's channel step: (light, channel) to drive alone at full, or None."""
+        rt = self.remote_test
+        if not rt or rt["zone"] != z["id"] or self.clock() >= rt["until"]:
+            return None
+        k, c = rt.get("light"), rt.get("channel")
+        if k is None or c is None or not (0 <= k < zone_lights(z)) or not (0 <= c < len(z["channels"])):
+            return None
+        return k, c
 
     # media
     def media_dir(self):
@@ -1349,6 +1393,10 @@ class Engine:
                     self.relay_state[z["id"]] = look["switch"] == "on"
                 enc = encode_jobs(grid, z["channels"], lut, self.aims_for(z, look, step), look["haze"] if look["mode"] != "off" else 0,
                                   self.relay_state.get(z["id"], False))
+                chk = self.channel_check_for(z)
+                if chk:  # every channel of the group at 0 except the one being checked
+                    enc = np.zeros_like(enc)
+                    enc[0, chk[0], chk[1]] = 255
             else:
                 enc = encode_pixels(grid, z["layout"], lut)
             if self.blackout:
@@ -1543,6 +1591,25 @@ def core_selftest():
     assert tg.shape == (1, 16, 3) and tg[0, :8].min() == 255 and tg[0, 8:].max() == 0, "Test lights all of light 1's sections"
     too_big = normalize_zone(dict(DEFAULT_ZONE, ip="127.0.0.1", start_channel=480, channels=bar_ch, cols=16))
     assert zone_problems(too_big), "2 x 34 channels from 480 runs past 512"
+    # Find and check (Dec 17): blink light 3 of 4 (counting left to right, as XI Booking lists them), then one channel
+    fz = normalize_zone(dict(DEFAULT_ZONE, ip="127.0.0.1", channels=[{"job": "dimmer"}, {"job": "red"}, {"job": "green"}, {"job": "blue"}], cols=4))
+    clock = eng.clock
+    for t, lit in ((0.1, True), (0.4, False)):
+        eng.clock = lambda t=t: 1000.0 + t
+        eng.remote_test = {"zone": fz["id"], "id": "f", "start": 1000.0, "until": 1100.0, "light": 2, "channel": None}
+        fg = eng.test_grid_for(fz)
+        assert (fg[0, 2].min() == 255) == lit and fg[0, [0, 1, 3]].max() == 0, "only light 3 blinks"
+    eng.clock = lambda: 1000.1
+    for flip, slot in ((False, 2), (True, 1)):  # a reversed chain: the light third from the left has the second address
+        fz2 = dict(fz, flip_x=flip)
+        enc = encode_jobs(eng.test_grid_for(fz2), fz2["channels"], eng.lut(), None, 0, False)
+        out = list(zone_patch(fz2, enc))[0][2]
+        assert [i for i in range(4) if out[i * 4 + 1] == 255] == [slot], (flip, list(out))
+    eng.remote_test = {"zone": fz["id"], "id": "c", "start": 1000.0, "until": 1100.0, "light": 1, "channel": 3}
+    assert eng.channel_check_for(fz) == (1, 3)
+    eng.remote_test["channel"] = 9
+    assert eng.channel_check_for(fz) is None, "a channel the light doesn't have is ignored"
+    eng.clock, eng.remote_test = clock, None
     assert eng.relay_state[relay["id"]] is True
     eng.set_look(ir, {"mode": "off", "switch": "keep"})
     eng.tick(0.05)
@@ -1619,6 +1686,9 @@ def core_selftest():
     time.sleep(0.05)
     w.tick(["127.0.0.1"], now=200.0)
     assert w.merging(now=200.0) == {"127.0.0.1": [0x31, 0x33]} and w.merging(now=260.0) == {}
+    rep_box = w.box_report("127.0.0.1", now=200.0)
+    assert rep_box["outputs"] == ["0:3:0", "0:3:1", "0:3:2", "0:3:3"] and rep_box["merging"] == ["0:3:1", "0:3:3"], rep_box
+    assert w.box_report("127.0.0.1", now=260.0)["outputs"] == []
     w.close()
     xi_beat.beat_selftest()
     print("core selftest ok")
