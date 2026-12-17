@@ -203,17 +203,36 @@ def normalize_look(look):
     return out
 
 
+MAX_SECTIONS = 128
+
+
 def normalize_channels(chs):
+    """A light's channels from XI Booking. `pixel` (Dec 17): which section of a pixel bar / multi-zone light the
+    channel drives, from 1; 0 = the whole light."""
     out = []
-    for c in (chs if isinstance(chs, list) else [])[:64]:
+    for c in (chs if isinstance(chs, list) else [])[:512]:
         c = c if isinstance(c, dict) else {}
         job = c.get("job") if c.get("job") in CHANNEL_JOBS else "fixed"
         try:
             value = int(clamp(round(float(c.get("value", 0) or 0)), 0, 255)) if job in VALUE_JOBS else 0
         except (TypeError, ValueError):
             value = 0
-        out.append({"job": job, "value": value})
+        try:
+            pixel = int(clamp(int(c.get("pixel", 0) or 0), 0, MAX_SECTIONS))
+        except (TypeError, ValueError):
+            pixel = 0
+        out.append({"job": job, "value": value, "pixel": pixel})
     return out
+
+
+def channel_sections(channels):
+    """How many sections each light has (1 for an ordinary light)."""
+    return max([c.get("pixel", 0) for c in channels] + [1])
+
+
+def zone_lights(z):
+    """Lights in a zone made from XI Booking's lights: the zone is lights x sections pixels wide."""
+    return max(1, z["cols"] // channel_sections(z["channels"])) if z.get("channels") else z["cols"]
 
 
 def normalize_spots(spots):
@@ -355,8 +374,9 @@ def zone_problems(z):
     probs = []
     n = len(z["layout"])
     if z["row_per_universe"] or z.get("channels"):
-        if z["start_channel"] - 1 + z["cols"] * n > 512:
-            probs.append(f"{z['cols']} px x {n} ch from ch {z['start_channel']} overflows 512 in a row")
+        units = zone_lights(z)
+        if z["start_channel"] - 1 + units * n > 512:
+            probs.append(f"{units} {'lights' if z.get('channels') else 'px'} x {n} ch from ch {z['start_channel']} overflows 512 in a row")
     if not z["ip"]:
         probs.append("no IP")
     else:
@@ -866,20 +886,37 @@ def encode_pixels(grid_bgr, layout, lut):
 
 
 def encode_jobs(grid_bgr, channels, lut, aims, haze, relay):
-    """1 x lights x 3 BGR -> 1 x lights x len(channels) bytes, each channel driven by its job.
+    """1 x (lights x sections) x 3 BGR -> 1 x lights x len(channels) bytes, each channel driven by its job.
+
+    Lights with sections (pixel bars; `pixel` on a channel, Dec 17): each light takes `sections` neighbouring
+    pixels of the grid, a section channel uses its own pixel, and a whole-light channel (master dimmer, strobe)
+    uses the light's average.
 
     Colour lights mix the colour (white taken out when there's a white channel) and hold any dimmer at full;
     lights with no colour mix put the brightness on the dimmer (or on white/UV when there's no dimmer).
     Pan/tilt come from `aims` (pan, tilt per light, 0-1), haze and fan from `haze` 0-3, relays from `relay`.
     Shutter, move speed and anything else are held at the value XI Booking gave them."""
+    secs = channel_sections(channels)
     g = lut[grid_bgr]
-    b, gg, r = g[..., 0].astype(np.int16), g[..., 1].astype(np.int16), g[..., 2].astype(np.int16)
-    lum = cv2.cvtColor(np.ascontiguousarray(g), cv2.COLOR_BGR2GRAY).astype(np.int16)
+    rows, cols = g.shape[:2]
+    lights = max(1, cols // secs)
+    lum_all = cv2.cvtColor(np.ascontiguousarray(g), cv2.COLOR_BGR2GRAY)
+    g = g[:, :lights * secs].reshape(rows, lights, secs, 3).astype(np.int16)
+    lum_all = lum_all[:, :lights * secs].reshape(rows, lights, secs).astype(np.int16)
     jobs = {c["job"] for c in channels}
     mix = bool(jobs & MIX_JOBS)
     has_w = "white" in jobs
-    w = np.minimum(np.minimum(r, gg), b) if mix and has_w else None
-    shape = r.shape
+    shape = (rows, lights)
+
+    def per(c, arr):
+        """This channel's slice: its own section, or the light's average for a whole-light channel."""
+        p = c.get("pixel", 0)
+        if p and p <= secs:
+            return arr[..., p - 1]
+        return np.round(arr.mean(axis=2)).astype(np.int16) if secs > 1 else arr[..., 0]
+
+    B, G, R = g[..., 0], g[..., 1], g[..., 2]
+    W = np.minimum(np.minimum(R, G), B) if mix and has_w else None
     full = np.full(shape, 255, np.int16)
     zero = np.zeros(shape, np.int16)
     pan = np.array([a[0] for a in aims], np.float64).reshape(shape) if aims else np.full(shape, DEFAULT_AIM[0])
@@ -889,6 +926,8 @@ def encode_jobs(grid_bgr, channels, lut, aims, haze, relay):
     chans = []
     for c in channels:
         job = c["job"]
+        r, gg, b, lum = per(c, R), per(c, G), per(c, B), per(c, lum_all)
+        w = per(c, W) if W is not None else None
         if job in ("red", "green", "blue"):
             v = {"red": r, "green": gg, "blue": b}[job]
             chans.append(v - w if w is not None else v)
@@ -960,7 +999,7 @@ def zone_universes(z):
     base = port_address(z["net"], z["subnet"], z["universe"])
     if z["row_per_universe"]:
         return [base + r for r in range(z["rows"])]
-    total = z["rows"] * z["cols"]
+    total = zone_lights(z) if z.get("channels") else z["rows"] * z["cols"]
     addrs, ch = [base], z["start_channel"] - 1
     for _ in range(total):
         if ch + n > 512:
@@ -1028,7 +1067,7 @@ class Engine:
 
     def aims_for(self, z, look, dt):
         """Pan and tilt (0-1) per light of a moving-head zone: the aim pad, else the look's spot or sweep, else Parked."""
-        n = z["cols"]
+        n = zone_lights(z)
         spots = z.get("spots") or {}
 
         def spot(name):
@@ -1059,11 +1098,12 @@ class Engine:
         now = self.clock()
         if not rt or rt["zone"] != z["id"] or now >= rt["until"]:
             return None
-        n = z["cols"]
-        grid = np.zeros((1, n, 3), np.uint8)
+        n = zone_lights(z)
+        s = channel_sections(z["channels"])
+        grid = np.zeros((1, z["cols"], 3), np.uint8)
         step = int((now - rt["start"]) // TEST_STEP_SECONDS)
         if step < n:
-            grid[0, step] = 255  # light 1 first; a reversed chain is flipped on the way out (zone_patch)
+            grid[0, step * s:(step + 1) * s] = 255  # light 1 first (all its sections); a reversed chain is flipped on the way out (zone_patch)
         else:
             grid[:] = 255
         return grid
@@ -1481,6 +1521,28 @@ def core_selftest():
     assert eng.aims_for(head, head["look"], 0) == [(0.5, 0.0), (0.5, 0.0)], "no spot = Parked"
     assert list(encode_jobs(eng.zone_grids[iz], haze["channels"], eng.lut(), None, 2, False)[0, 0]) == [160, 160]
     assert list(encode_jobs(eng.zone_grids[ir], relay["channels"], eng.lut(), None, 0, True)[0, 0]) == [255]
+    # lights with sections (Dec 17): 2 pixel bars of 8 RGBA sections + whole-bar strobe and dimmer (Mega Bar 34ch)
+    bar_ch = ([{"job": j, "pixel": p} for p in range(1, 9) for j in ("red", "green", "blue", "amber")]
+              + [{"job": "shutter", "value": 0}, {"job": "dimmer"}])
+    bar = normalize_zone(dict(DEFAULT_ZONE, ip="127.0.0.1", channels=bar_ch, cols=2 * channel_sections(normalize_channels(bar_ch))))
+    assert channel_sections(bar["channels"]) == 8 and zone_lights(bar) == 2 and bar["cols"] == 16 and not zone_problems(bar)
+    assert zone_universes(bar) == [port_address(0, 0, 0)]
+    g = np.zeros((1, 16, 3), np.uint8)
+    for px in range(16):
+        g[0, px] = (0, 0, 16 * px + 10)  # each section its own red
+    lin = build_lut(1.0)
+    e = encode_jobs(g, bar["channels"], lin, None, 0, False)
+    assert e.shape == (1, 2, 34), e.shape
+    assert [int(e[0, 0, 4 * k]) for k in range(8)] == [16 * k + 10 for k in range(8)], "bar 1: section k red = its own pixel"
+    assert [int(e[0, 1, 4 * k]) for k in range(8)] == [16 * (8 + k) + 10 for k in range(8)], "bar 2 starts at pixel 9"
+    assert int(e[0, 0, 33]) == 255 and int(e[0, 0, 32]) == 0, "dimmer held full under colour, shutter at its value"
+    eng.remote_test = {"zone": bar["id"], "id": "t", "start": 0.0, "until": 99.0}
+    clock, eng.clock = eng.clock, (lambda: 0.1)
+    tg = eng.test_grid_for(bar)
+    eng.clock, eng.remote_test = clock, None
+    assert tg.shape == (1, 16, 3) and tg[0, :8].min() == 255 and tg[0, 8:].max() == 0, "Test lights all of light 1's sections"
+    too_big = normalize_zone(dict(DEFAULT_ZONE, ip="127.0.0.1", start_channel=480, channels=bar_ch, cols=16))
+    assert zone_problems(too_big), "2 x 34 channels from 480 runs past 512"
     assert eng.relay_state[relay["id"]] is True
     eng.set_look(ir, {"mode": "off", "switch": "keep"})
     eng.tick(0.05)

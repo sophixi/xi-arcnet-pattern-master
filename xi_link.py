@@ -358,7 +358,10 @@ class Link:
                     "id": g["id"], "source": "booking", "enabled": True,
                     "name": str(g.get("name") or "Lights")[:60], "area": str(g.get("area") or "")[:40],
                     "ip": str(g.get("ip") or ""), "net": net, "subnet": sub, "universe": uni,
-                    "start_channel": int(g.get("start", 1)), "cols": int(g.get("count", 1)), "rows": 1,
+                    "start_channel": int(g.get("start", 1)),
+                    # a pixel bar of 8 sections is 8 pixels wide per light (Dec 17)
+                    "cols": int(g.get("count", 1)) * core.channel_sections(core.normalize_channels(g.get("channels") or [])),
+                    "rows": 1,
                     "flip_x": bool(g.get("reverse")), "channels": g.get("channels") or [], "spots": g.get("spots") or {},
                 }
             except (TypeError, ValueError):
