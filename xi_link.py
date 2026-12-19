@@ -14,8 +14,12 @@ changes wait until someone presses Back to remote here or Take back control in X
 copied here and fire on this PC's clock, so they still fire if the internet drops. The last state is saved, so a
 restart with no internet comes back the same.
 
-The network calls run on one background thread; everything that touches the engine runs on the main (Tk) thread
-through tick().
+Instant updates (Dec 18, xi_push.py): when XI Booking's sync carries `push`, a websocket to the push service tells
+this PC the moment something changes, and the sync runs straight away instead of at the next poll. Right after
+applying a version it POSTs {"applied": …}, so the phone shows "On the lights". Polling stays underneath.
+
+The network calls run on two background threads (syncs and "applied" on a fast one, so a slow status report or
+download never holds up a tap); everything that touches the engine runs on the main (Tk) thread through tick().
 """
 import datetime
 import hashlib
@@ -31,11 +35,15 @@ import urllib.request
 
 import xi_beat
 import xi_core as core
+import xi_push
 from xi_update import https_context
 
 PAIR_PATH = "/api/public/lighting/pair"
 DEVICE_PATH = "/api/public/lighting/device"
 MEDIA_PATH = "/api/public/lighting/media"
+PUSH_AUTH_PATH = "/api/public/lighting/push-auth"
+PUSH_RECHECK = 0.3        # a fetch that came back older than the pushed version is tried again this soon
+PUSH_RECHECK_FOR = 3.0
 MAX_MEDIA_BYTES = 25 * 1024 * 1024
 DOWNLOAD_TIMEOUT = 120.0
 DOWNLOAD_RETRY = 60.0
@@ -43,6 +51,17 @@ SAFE_FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
 STATUS_EVERY = 30.0
 RETRY_AFTER_ERROR = 15.0
 TIMEOUT = 8.0
+
+
+def _iso_now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def _version_int(v):
+    try:
+        return int(str(v or "0").split(".")[0] or 0)
+    except ValueError:
+        return 0
 
 
 def _parse_time(s):
@@ -82,21 +101,69 @@ class Link:
         self._want = {}                # file name -> sha256 still to download into the media folder
         self._retry_at = {}            # file name -> time a failed download is tried again
         self._sha_cache = {}           # path -> (mtime, size, sha256)
+        self._fast_jobs = queue.Queue()  # syncs and "applied": never stuck behind a status report or a download
+        self._sync_lock = threading.Lock()
+        self._sync_busy = False
+        self._sync_again = False
+        self._push_v = 0                  # newest version the push service announced
+        self._push_until = 0.0
+        self.applied_version = 0
+        self.local_url = ""               # the local backup page's address (xi_local.py), for the status report
+        self._local_seq = 0
+        self._local_pending = None        # a tap on the local page not yet recorded by XI Booking
+        self.push = xi_push.Push(self._push_auth, self._push_wake)
         if cfg["booking_token"]:
             self.state = "paired"
             if self.payload:
                 self.apply(self.payload, first=True)
                 self.want_media(self.payload.get("media"))
-        threading.Thread(target=self._worker, daemon=True).start()
+                self.push.configure(self.payload.get("push"))
+        threading.Thread(target=self._worker, args=(self._jobs,), daemon=True).start()
+        threading.Thread(target=self._worker, args=(self._fast_jobs,), daemon=True).start()
 
     # ------------------------------------------------------------ network (background thread) ----
-    def _worker(self):
+    def _worker(self, jobs):
         while True:
-            kind, args = self._jobs.get()
+            kind, args = jobs.get()
             try:
+                if kind in ("applied", "local") and len(args) > 2 and isinstance(args[2], dict):
+                    args[2]["sentAt"] = _iso_now()  # this PC's clock when it went, so XI Booking can line up the clocks
                 self._results.put((kind, self._download(*args) if kind == "download" else self._call(*args), None))
             except Exception as e:  # network down, server error: reported, retried later
                 self._results.put((kind, None, e))
+
+    # ------------------------------------------------------------ instant updates (push thread) ----
+    def _push_auth(self, socket_id, channel):
+        """The push service asks this PC to prove it may hear its venue's channel: XI Booking signs it."""
+        res = self._call("POST", PUSH_AUTH_PATH, {"socket_id": socket_id, "channel_name": channel}, self.cfg["booking_token"])
+        if not isinstance(res, dict) or not res.get("auth"):
+            raise PermissionError("XI Booking didn't sign the channel")
+        return str(res["auth"])
+
+    def _push_wake(self, v):
+        """A change in XI Booking: sync now, from this thread, without waiting for the next tick."""
+        if v <= self._state_version():
+            return
+        self._push_v = max(self._push_v, v)
+        self._push_until = self.now() + PUSH_RECHECK_FOR
+        self._start_sync(from_push=True)
+
+    def _state_version(self):
+        try:
+            return int(str(self.version).split(".")[0] or 0)
+        except ValueError:
+            return 0
+
+    def _start_sync(self, from_push=False):
+        with self._sync_lock:
+            if self._sync_busy:
+                self._sync_again = self._sync_again or from_push
+                return False
+            if self.state != "paired" or not self.cfg["booking_token"] or self._local_pending:
+                return False
+            self._sync_busy = True
+        self._fast_jobs.put(("sync", ("GET", f"{DEVICE_PATH}?v={self.version}", None, self.cfg["booking_token"])))
+        return True
 
     def _call(self, method, path, body=None, token=""):
         url = self.cfg["booking_url"] + path
@@ -169,6 +236,9 @@ class Link:
                 self._want[name] = sha
 
     def _send(self, kind, *args):
+        if kind == "applied":
+            self._fast_jobs.put((kind, args))
+            return
         self._busy = True
         self._jobs.put((kind, args))
 
@@ -185,6 +255,7 @@ class Link:
         self.message = ""
 
     def unpair(self):
+        self.push.stop()
         self.cfg["booking_token"] = ""
         self.cfg["link_cache"] = {}
         self.cfg["scenes_sent"] = False
@@ -214,23 +285,35 @@ class Link:
                 kind, res, err = self._results.get_nowait()
             except queue.Empty:
                 break
-            self._busy = False
+            if kind == "sync":
+                with self._sync_lock:
+                    self._sync_busy = False
+                    again, self._sync_again = self._sync_again, False
+                if again:
+                    self._next_sync = 0  # a push came in while that sync was out: ask again straight away
+            elif kind != "applied":
+                self._busy = False
             changed |= self._handle(kind, res, err)
+            if kind == "sync" and self._next_sync == 0:
+                self._start_sync(from_push=True)
         t = self.now()
         if not self._busy:
             if self.state == "pairing" and self._pair_key and t >= self._pair_next:
                 self._send("pair_wait", "GET", f"{PAIR_PATH}?key={self._pair_key}")
             elif self.state == "paired":
-                if t >= self._next_status and (self._status_dirty or t - self._last_status_at() >= STATUS_EVERY):
+                if self._local_pending and t >= self._local_pending.get("next", 0):
+                    self._local_pending["next"] = t + RETRY_AFTER_ERROR
+                    self._send("local", "POST", DEVICE_PATH, {"localChange": self._local_pending["change"]}, self.cfg["booking_token"])
+                elif t >= self._next_status and (self._status_dirty or t - self._last_status_at() >= STATUS_EVERY):
                     self._next_status = t + 2
                     self._send("status", "POST", DEVICE_PATH, {"status": self.status()}, self.cfg["booking_token"])
-                elif t >= self._next_sync:
-                    self._send("sync", "GET", f"{DEVICE_PATH}?v={self.version}", None, self.cfg["booking_token"])
                 else:
                     due = [n for n in self._want if self._retry_at.get(n, 0) <= t]
                     if due:
                         self._downloading = due[0]
                         self._send("download", due[0], self._want[due[0]])
+        if self.state == "paired" and t >= self._next_sync and not self._local_pending:
+            self._start_sync()
         changed |= self.fire_due_cues(t)
         return changed
 
@@ -239,6 +322,14 @@ class Link:
 
     def _handle(self, kind, res, err):
         t = self.now()
+        if kind == "applied":
+            return False  # best effort: the next status report carries the same
+        if kind == "local":
+            if err is None and isinstance(res, dict) and not res.get("unpaired") and not res.get("errors"):
+                # XI Booking recorded it (or knew of something newer): its state is the truth again
+                self._local_pending = None
+                self._next_sync = 0
+            return False
         if kind == "download":
             if err is None and res:
                 name = res.get("file")
@@ -299,6 +390,7 @@ class Link:
             self._next_sync = t + max(1, float(res.get("pollSeconds", 10)))
             self.message = "Connected to XI Booking."
             if res.get("changed"):
+                self.push.configure(res.get("push"))
                 uc = res.get("updateCheck")
                 # Check for update (Lighting → Setup): honoured in local mode too; the app runs it (App.link_tick)
                 self.update_request = str(uc.get("id", ""))[:60] if isinstance(uc, dict) else ""
@@ -307,7 +399,9 @@ class Link:
                 self.cfg["link_cache"] = res
                 self.apply(res)
                 self.want_media(res.get("media"))
-                return True
+            if self._push_v > self._state_version() and t < self._push_until:
+                self._next_sync = t + PUSH_RECHECK  # pushed before XI Booking's write was visible: look again shortly
+            return bool(res.get("changed"))
         return False
 
     # ------------------------------------------------------------ applying XI Booking's state ----
@@ -326,9 +420,16 @@ class Link:
             self._status_dirty = True
         if self.mode != "remote":
             return
+        self._quick_before, self._quick_name = {}, None  # XI Booking's state is the truth again
         scene = eng.scene(p.get("sceneId") or "")
         new_scene = scene is not None and (first or scene["id"] != cfg["current_scene"])
-        fade = 0.0 if first else (scene["fade"] if new_scene else 0.3)
+        scene_fade = scene["fade"] if scene else 0.0
+        if p.get("sceneFade") is not None:  # Snap on the phone's scene grid (Dec 18)
+            try:
+                scene_fade = core.clamp(float(p["sceneFade"]), 0, 10)
+            except (TypeError, ValueError):
+                pass
+        fade = 0.0 if first else (scene_fade if new_scene else 0.3)
         overrides = p.get("overrides") or {}
         for i, z in enumerate(cfg["zones"]):
             want = overrides.get(z["id"]) or (scene["looks"].get(z["id"]) if scene else None)
@@ -341,6 +442,11 @@ class Link:
         if "beat" in p:
             eng.beat = xi_beat.normalize_beat(p.get("beat"))
         self._status_dirty = True
+        v = _version_int(p.get("version"))
+        if not first and v > self.applied_version and self.cfg["booking_token"]:
+            # straight away, on the fast thread: the phone's "Sending…" becomes "On the lights"
+            self.applied_version = v
+            self._send("applied", "POST", DEVICE_PATH, {"applied": {"version": v, "at": _iso_now()}}, self.cfg["booking_token"])
         if self.on_change:
             self.on_change()
 
@@ -454,6 +560,111 @@ class Link:
                 self.on_change()
         return fired
 
+    # ------------------------------------------------------------ the local backup page (xi_local.py) ----
+    QUICK_COLOURS = [("Red", "#ff0000"), ("Amber", "#ff9a00"), ("Warm white", "#ffd9a0"), ("Blue", "#0010ff"),
+                     ("Purple", "#7a00ff"), ("Pink", "#ff1a8c"), ("Green", "#00ff20")]
+
+    def _quick_colours(self):
+        got = (self.payload or {}).get("quickColours")
+        if isinstance(got, list) and got:
+            return [(str(c.get("name")), core.normalize_look({"color": c.get("color")})["color"]) for c in got if isinstance(c, dict)]
+        return list(self.QUICK_COLOURS)
+
+    @staticmethod
+    def _colourable(z):
+        """Quick colours skip hazers and switches (a solid look would switch the haze off)."""
+        jobs = {c.get("job") for c in z.get("channels") or [] if isinstance(c, dict)}
+        return z["enabled"] and not (jobs & {"haze", "fan", "relay"})
+
+    def _targets(self):
+        out = []
+        for z in self.cfg["zones"]:
+            a = z["area"] or "Other"
+            if self._colourable(z) and a not in out:
+                out.append(a)
+        return out + ["*"]
+
+    def local_snapshot(self):
+        """What the local page shows (read by the page's server thread; built from plain values)."""
+        cfg, eng = self.cfg, self.engine
+        pins = [p for p in (self.payload or {}).get("gridPins") or [] if isinstance(p, str)]
+        scenes = list(cfg["scenes"])
+        scenes.sort(key=lambda sc: pins.index(sc["id"]) if sc["id"] in pins else len(pins))
+        targets = self._targets()
+        want = str((self.payload or {}).get("quickTarget") or "")
+        target = want if want in targets else next((t for t in targets if t.lower() == "stage"), "*")
+
+        def swatch(sc):
+            for look in sc["looks"].values():
+                if look.get("mode") in ("solid", "pattern") and look.get("level", 1) > 0:
+                    return look.get("color", "#d6d3d1")
+            return "#d6d3d1"
+        return {
+            "scenes": [{"id": sc["id"], "name": sc["name"], "swatch": swatch(sc),
+                        "strobe": any(core.normalize_look(lk).get("pattern") in ("Static", "Lightning") and lk.get("mode") == "pattern"
+                                      for lk in sc["looks"].values())} for sc in scenes],
+            "current": cfg["current_scene"],
+            "quick": getattr(self, "_quick_name", None),
+            "colours": [{"name": n, "color": c} for n, c in self._quick_colours()],
+            "targets": targets,
+            "target": target,
+            "master": int(round(cfg["master_level"] * 100)),
+            "blackout": bool(eng.blackout),
+        }
+
+    def apply_local(self, what):
+        """A tap on the local page (main thread): on the lights now, the same as a change from XI Booking, then
+        reported to XI Booking, which records it when it can (last change wins there). Until it's recorded, syncs
+        wait, so an older state from XI Booking never undoes the tap."""
+        eng, cfg = self.engine, self.cfg
+        kind = what.get("kind")
+        if kind == "scene":
+            sc = eng.scene(what.get("sceneId") or "")
+            if not sc:
+                return False
+            eng.apply_scene(sc["id"], 0.3 if what.get("snap") else None)
+            eng.blackout = False
+            self._quick_before, self._quick_name = {}, None
+            if self.payload:
+                self.payload["overrides"] = {}
+        elif kind == "colour":
+            names = dict(self._quick_colours())
+            if what.get("name") not in names:
+                return False
+            target = what.get("target") or "*"
+            look = core.normalize_look({"mode": "solid", "color": names[what["name"]], "level": 1})
+            before = getattr(self, "_quick_before", None) or {}
+            for i, z in enumerate(cfg["zones"]):
+                if self._colourable(z) and (target == "*" or (z["area"] or "Other") == target):
+                    before.setdefault(z["id"], dict(z["look"]))
+                    eng.set_look(i, look, 0.3)
+            self._quick_before, self._quick_name = before, what["name"]
+            eng.blackout = False
+        elif kind == "back":
+            before = getattr(self, "_quick_before", None) or {}
+            sc = eng.scene(cfg["current_scene"])
+            for i, z in enumerate(cfg["zones"]):
+                if z["id"] in before:
+                    eng.set_look(i, before[z["id"]], 0.3)
+                elif sc and z["id"] in sc["looks"] and not before:
+                    eng.set_look(i, sc["looks"][z["id"]], 0.3)
+            self._quick_before, self._quick_name = {}, None
+            eng.blackout = False
+        elif kind == "master":
+            cfg["master_level"] = core.clamp(float(what.get("level", 100)) / 100, 0, 1)
+        elif kind == "blackout":
+            eng.blackout = bool(what.get("on"))
+        else:
+            return False
+        self._local_seq += 1
+        change = {"at": _iso_now(), "id": f"{int(self.now())}-{self._local_seq}", "what": what}
+        if self.state == "paired":
+            self._local_pending = {"change": change, "next": 0}
+        self._status_dirty = True
+        if self.on_change:
+            self.on_change()
+        return True
+
     # ------------------------------------------------------------ what this PC reports ----
     def status(self):
         eng, cfg = self.engine, self.cfg
@@ -484,6 +695,9 @@ class Link:
             "beat": eng.beat_tracker.status(),
             "update": {"checkId": cfg.get("update_check_done", ""), "message": self.update_message[:200],
                        "at": self.update_at},
+            "push": self.push.status(),
+            "localUrl": self.local_url,
+            "applied": {"version": self.applied_version},
         }
         if not cfg["scenes_sent"]:
             out["localScenes"] = [{"id": s["id"], "name": s["name"], "fadeSeconds": s["fade"], "renterOk": s["renter_ok"],
@@ -498,7 +712,9 @@ class Link:
             return f"XI Booking: waiting for code {self.pair_code[:3]} {self.pair_code[3:]}" if self.pair_code else "XI Booking: getting a code…"
         online = self.now() - self.last_ok < 60
         mode = "LOCAL (XI Booking changes wait)" if self.mode == "local" else "remote"
-        return f"XI Booking: {'online' if online else 'offline, keeping last look'} · {mode}"
+        instant = "instant updates on" if self.push.connected else "instant updates off (checking every 10 s)"
+        local = f" · local page {self.local_url}" if self.local_url else ""
+        return f"XI Booking: {'online' if online else 'offline, keeping last look'} · {mode} · {instant}{local}"
 
 
 def link_selftest():
@@ -649,4 +865,69 @@ def link_selftest():
     assert up["checkId"] == "req-1" and up["message"].startswith("Up to date"), up
     link._handle("sync", {"changed": True, "version": "u2"}, None)
     assert link.update_request == ""
+
+    # ---- Dec 18: instant updates, "applied", Snap, and the local backup page ----
+    link3 = Link(cfg, eng, now=lambda: clock[0])
+    sent3 = []
+    link3._send = lambda kind, *args: sent3.append((kind, args))
+    link3.mode = "remote"
+    cfg["booking_token"] = "t" * 40
+    link3.state = "paired"
+    fast = link3._fast_jobs = queue.Queue()  # no worker reads this one: nothing goes out on the network
+    link3.version = "20.1"
+    # a push for a version we already have does nothing; a newer one syncs at once on the fast thread's queue
+    link3._push_wake(20)
+    assert fast.empty()
+    link3._push_wake(21)
+    kind, args = fast.get_nowait()
+    assert kind == "sync" and args[1] == f"{DEVICE_PATH}?v=20.1" and link3._sync_busy
+    link3._push_wake(22)  # while that one is out: one more straight after, not a pile
+    assert fast.empty() and link3._sync_again
+    # the sync comes back: applied with Snap's fade, and "applied" goes at once
+    s3 = dict(payload, version="22.5", sceneId="s2", sceneFade=0.3, claim=cfg["link_claim"],
+              push={"provider": "pusher", "key": "bad key!", "cluster": "us3", "channel": "private-xi-lighting-xi"})
+    cfg["current_scene"] = "s1"
+    link3._results.put(("sync", s3, None))
+    link3.tick()
+    assert cfg["current_scene"] == "s2" and eng.fades and link3.applied_version == 22
+    fz = eng.fades.get("bar") or {}
+    assert not fz or abs(fz.get("dur", 0.3) - 0.3) < 1e-6, fz
+    ap = [a for k, a in sent3 if k == "applied"]
+    assert ap and ap[-1][2]["applied"]["version"] == 22 and ap[-1][2]["applied"]["at"], sent3
+    assert link3.push.info is None, "a malformed push field means off"
+    assert link3.status()["push"] == {"connected": False, "since": ""} and link3.status()["applied"] == {"version": 22}
+    # a fetch older than the pushed version is tried again shortly
+    link3._push_v = 30
+    link3._push_until = clock[0] + 3
+    link3._handle("sync", {"changed": False, "pollSeconds": 10}, None)
+    assert link3._next_sync <= clock[0] + 0.31
+
+    # local page: a scene tap goes on the lights now, waits to be recorded, and holds off syncs until it is
+    snap = link3.local_snapshot()
+    assert [x["id"] for x in snap["scenes"]] == ["s1", "s2"] and snap["target"] == "*" and snap["colours"][0]["name"] == "Red"
+    assert "Bar" in snap["targets"]
+    link3.state = "paired"
+    assert link3.apply_local({"kind": "scene", "sceneId": "s1", "snap": True}) and cfg["current_scene"] == "s1"
+    assert link3._local_pending and not link3._start_sync()
+    sent3.clear()
+    link3._busy = False
+    link3._next_status = clock[0] + 99
+    link3.tick()
+    assert sent3 and sent3[-1][0] == "local" and sent3[-1][1][2]["localChange"]["what"] == {"kind": "scene", "sceneId": "s1", "snap": True}
+    link3._handle("local", {"ok": True}, None)
+    assert link3._local_pending is None and link3._next_sync == 0
+    # quick colour on one area, then Back to scene puts back what it had
+    bar_i = [z["id"] for z in cfg["zones"]].index("bar")
+    eng.set_look(bar_i, {"mode": "solid", "color": "#123456"})
+    link3.apply_local({"kind": "colour", "name": "Blue", "target": "Bar"})
+    assert cfg["zones"][bar_i]["look"]["color"] == "#0010ff" and cfg["zones"][0]["look"]["mode"] != "solid"
+    assert link3.local_snapshot()["quick"] == "Blue"
+    link3.apply_local({"kind": "back"})
+    assert cfg["zones"][bar_i]["look"]["color"] == "#123456"
+    link3.apply_local({"kind": "master", "level": 40})
+    assert cfg["master_level"] == 0.4
+    link3.apply_local({"kind": "blackout", "on": True})
+    assert eng.blackout
+    assert not link3.apply_local({"kind": "scene", "sceneId": "nope"})
+    eng.blackout = False
     print("link selftest ok")

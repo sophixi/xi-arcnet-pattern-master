@@ -23,6 +23,8 @@ import numpy as np
 
 import xi_core as core
 import xi_link
+import xi_local
+import xi_push
 import xi_update
 
 APP = "XI Pattern Master"
@@ -84,6 +86,11 @@ class App:
         self.engine.listen_for_beats()
         self.link = xi_link.Link(self.cfg, self.engine, app_version=xi_update.BUILD_SHA[:12])
         self.link.on_change = self.on_link_change
+        # the local backup page on the staff Wi-Fi (Dec 18): reads a snapshot the Tk thread refreshes
+        self._local_snap = self.link.local_snapshot()
+        self.local = xi_local.LocalServer(lambda: self._local_snap)
+        self._local_check = 0.0
+        self._link_ui_at = 0.0
         self.sel = 0 if self.cfg["zones"] else -1
         self._loading_form = False
         self._save_pending = None
@@ -811,17 +818,44 @@ class App:
 
     # XI Booking link
     def link_tick(self):
+        """Every 50 ms: pick up what XI Booking (or the local page) sent, so a tap reaches the lights quickly. The
+        screens, the update check and the local page's settings only every 250 ms or so."""
         try:
             self.link.fps = self.actual_fps
-            if self.link.tick():
+            changed = self.link.tick()
+            while True:  # taps on the local page, applied here on the Tk thread
+                try:
+                    what = self.local.taps.get_nowait()
+                except queue.Empty:
+                    break
+                changed |= self.link.apply_local(what)
+            if changed:
                 self.schedule_save()
-            req = self.link.update_request
-            if req and req != self.cfg["update_check_done"]:
-                self.remote_update_check(req)
-            self.refresh_link_ui()
+            t = time.monotonic()
+            if t - self._link_ui_at >= 0.25:
+                self._link_ui_at = t
+                req = self.link.update_request
+                if req and req != self.cfg["update_check_done"]:
+                    self.remote_update_check(req)
+                self._local_snap = self.link.local_snapshot()
+                if t >= self._local_check:
+                    self._local_check = t + 10
+                    self.local_page_check()
+                self.refresh_link_ui()
         except Exception as e:  # the link must never stop the lights
             self.status.configure(text=f"XI Booking link error: {e}")
-        self.root.after(250, self.link_tick)
+        self.root.after(50, self.link_tick)
+
+    def local_page_check(self):
+        """Listen on the Wi-Fi address while XI Booking has a PIN set (never the Art-Net port)."""
+        pin = (self.link.payload or {}).get("local") if self.link.state == "paired" else None
+        ip = self.cfg["local_ip"] if xi_local.usable_address(self.cfg["local_ip"], self.cfg["bind_ip"]) else ""
+        ip = ip or (xi_local.wifi_address(self.cfg["bind_ip"]) if pin else "")
+        self.local.configure(pin, ip)
+        url = self.local.url
+        if url != self.link.local_url:
+            self.link.local_url = url
+            self.link._status_dirty = True
 
     def on_link_change(self):
         """XI Booking changed scenes, looks or dimmers: bring the screens up to date."""
@@ -1260,6 +1294,11 @@ class App:
 
     def quit(self):
         try:
+            self.local.stop()
+            self.link.push.stop()
+        except Exception:
+            pass
+        try:
             self.engine.all_dark()
         finally:
             self.save_now()
@@ -1293,6 +1332,8 @@ def selftest():
     eng.nodes.close()
     core.core_selftest()
     xi_link.link_selftest()
+    xi_push.push_selftest()  # instant updates: a fake push service on localhost
+    xi_local.local_selftest()  # the local backup page: binding, PIN and lockout, taps
     tk.Tcl()  # Tcl/Tk runtime bundled
     import certifi, os as _os, xi_update  # certificates bundled, so update checks don't rely on Windows' list
     assert _os.path.exists(certifi.where()), "certifi bundle missing"
