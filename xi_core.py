@@ -13,6 +13,7 @@ runs the engine without a window.
 """
 import copy
 import json
+import re
 import os
 import socket
 import struct
@@ -139,6 +140,7 @@ DEFAULT_CONFIG = {
     "link_claim": 0,             # the last "Take back control" seen
     "scenes_sent": False,        # local scenes offered to XI Booking once after pairing
     "beat_nudge_ms": 0,          # beat sync: move the pulse later (+) or earlier (-) to line up with the room
+    "local_ip": "",              # local backup page (Dec 18): the Wi-Fi address to listen on (blank = find it)
     "zones": [
         dict(DEFAULT_ZONE, name="Main Array", ip="2.0.0.200", net=0, subnet=3, universe=0,
              start_channel=1, cols=35, rows=12, layout="L", row_per_universe=True),
@@ -428,6 +430,8 @@ def normalize_config(c):
     out["link_cache"] = out["link_cache"] if isinstance(out["link_cache"], dict) else {}
     out["link_claim"] = int(out["link_claim"] or 0)
     out["scenes_sent"] = bool(out["scenes_sent"])
+    ip = str(out.get("local_ip") or "").strip()
+    out["local_ip"] = ip if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ip) else ""
     try:
         out["beat_nudge_ms"] = int(clamp(round(float(out["beat_nudge_ms"])), -300, 300))
     except (TypeError, ValueError):
