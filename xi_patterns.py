@@ -20,6 +20,22 @@ def smoothstep(e0, e1, x):
     return t * t * (3 - 2 * t)
 
 
+def from_both_ends(render_up, H, W):
+    """Turn an upward pattern so it rises along the long side from both ends at once.
+
+    The main array is 12 rows of 35 on the ceiling, with the 35 running bar to stage,
+    so "up" for Fire and Equalizer should run along the 35, starting at the bar end
+    and the stage end together and meeting in the middle. render_up(h, w) draws the
+    pattern with its bottom at the last row; each half of the length gets a copy
+    turned on its side, the left one mirrored.
+    """
+    half = (W + 1) // 2
+    up = render_up(half, H)             # half x H, bottom = last row
+    right = up.T                        # H x half, bottom at the right end
+    left = right[:, ::-1]               # bottom at the left end
+    return np.ascontiguousarray(np.concatenate([left, right], axis=1)[:, :W])
+
+
 class Pattern:
     grid = False  # True: render(rows, cols); False: render(H, W)
 
@@ -247,7 +263,8 @@ def _xy(H, W):
 
 
 class Fire(Pattern):
-    """Flames licking upward: wrapped value noise scrolling up, hottest at the bottom."""
+    """Flames from both ends of a wide zone, meeting in the middle (the array: from the
+    bar end and the stage end). A tall zone burns upward; a single row just flickers."""
     def __init__(self):
         super().__init__()
         self.g1 = self.rng.random((24, 48)).astype(np.float32)
@@ -259,6 +276,11 @@ class Fire(Pattern):
         return cv2.remap(g, x, np.mod(y, g.shape[0]).astype(np.float32), cv2.INTER_CUBIC, borderMode=cv2.BORDER_WRAP)
 
     def render(self, H, W, scale):
+        if W > H > 8:  # a wide zone of several rows (the main array)
+            return from_both_ends(lambda h, w: self._render_up(h, w, scale), H, W)
+        return self._render_up(H, W, scale)
+
+    def _render_up(self, H, W, scale):
         aspect = W / max(1, H)
         cy = 3.0 / scale
         n = (0.65 * self._layer(self.g1, H, W, cy * aspect, cy, self.t * 2.2)
@@ -418,7 +440,9 @@ class Bounce(Pattern):
 
 
 class Equalizer(Pattern):
-    """Columns rising and falling like a sound meter (on one row: brightness rises and falls)."""
+    """Bars rising and falling like a sound meter. On a wide zone of several rows (the
+    array) each row is a bar rising from both ends toward the middle; on one row the
+    brightness rises and falls; a tall zone rises from the bottom."""
     grid = True
 
     def __init__(self):
@@ -426,9 +450,15 @@ class Equalizer(Pattern):
         self.noise = Noise()
 
     def render(self, rows, cols, scale):
+        if cols > rows > 1:
+            # peak 0.9: the two halves of a bar never quite meet, so it reads as a meter, not a lit row
+            return from_both_ends(lambda h, w: self._render_up(h, w, scale, 0.9), rows, cols)
+        return self._render_up(rows, cols, scale)
+
+    def _render_up(self, rows, cols, scale, peak=1.0):
         self.noise.t = self.t * 1.6
         lev = self.noise.render(4, max(4, cols), scale)[1][:cols]
-        lev = np.clip((lev - 0.15) * 1.3, 0, 1)
+        lev = np.clip((lev - 0.15) * 1.3, 0, 1) * peak
         if rows == 1:
             return lev[None, :].astype(np.float32)
         h = lev * rows  # bulbs lit from the bottom, the top one partly, so bars glide instead of jumping
