@@ -20,6 +20,7 @@ BEAT_TYPE = 0x28
 NEUTRAL_PITCH = 0x100000
 NO_BEAT_SECONDS = 4.0      # no beat this long: lights hold at Highest
 SWITCH_DECK_SECONDS = 2.0  # the followed deck silent this long: follow whichever plays next
+MOTION_REF_BPM = 120.0     # patterns locked to the beat move at their normal speed at this tempo
 PULSE_FADE = 0.7           # the fade from Highest to Lowest takes this much of the beat (or bar)
 DEFAULT_BEAT = {"on": False, "low": 30, "high": 100, "bar": False, "areas": []}
 
@@ -78,6 +79,7 @@ class BeatTracker:
         self.beat_in_bar = 1
         self.last_beat = None
         self.nudge = 0.0  # seconds; positive = lights later
+        self.count = 0    # beats heard so far (from any deck), for locking pattern motion to the beat
 
     def feed(self, data, at=None):
         got = parse_beat_packet(data)
@@ -90,6 +92,7 @@ class BeatTracker:
         if self.deck and device != self.deck and self.last_beat is not None and t - self.last_beat < SWITCH_DECK_SECONDS:
             return False
         self.deck, self.bpm, self.beat_in_bar, self.last_beat = device, bpm, beat, t
+        self.count += 1
         return True
 
     def heard(self, now=None):
@@ -106,6 +109,15 @@ class BeatTracker:
         if bar:
             return min(1.0, ((self.beat_in_bar - 1) + since) / 4.0)
         return min(1.0, since)
+
+    def beats(self, now=None):
+        """A beat clock for pattern motion: whole beats heard plus an eased push through the
+        current one (fast right after the beat, settling before the next), so motion surges
+        on every beat. None when no beat has come for a while."""
+        ph = self.phase(False, now)
+        if ph is None:
+            return None
+        return (self.count - 1) + (1 - (1 - ph) ** 3)
 
     def status(self, now=None):
         heard = self.heard(now)

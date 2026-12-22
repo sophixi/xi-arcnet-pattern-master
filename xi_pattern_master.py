@@ -481,6 +481,9 @@ class App:
         self.v_nudge = tk.IntVar(value=self.cfg["beat_nudge_ms"])
         ttk.Spinbox(brow2, from_=-300, to=300, increment=10, width=6, textvariable=self.v_nudge,
                     command=lambda: self.set_global("beat_nudge_ms", int(self.v_nudge.get()))).pack(side="left", padx=4)
+        self.v_beat_motion = tk.BooleanVar(value=self.cfg.get("beat_motion", True))
+        ttk.Checkbutton(bt, text="Patterns move with the beat (while the CDJs play)", variable=self.v_beat_motion,
+                        command=lambda: self.set_global("beat_motion", bool(self.v_beat_motion.get()))).pack(anchor="w", pady=(4, 0))
         self.beat_status = ttk.Label(bt, text="", foreground="#555", wraplength=320, justify="left")
         self.beat_status.pack(anchor="w")
         up = ttk.LabelFrame(f, text="Updates", padding=6)
