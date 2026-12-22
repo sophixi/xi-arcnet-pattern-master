@@ -1095,8 +1095,11 @@ class Engine:
     def motion_dt(self, dt):
         """How far patterns move this tick. Normally dt. While the CDJs are playing (and
         Beat motion is on) it follows the beat clock instead: the tempo sets the speed
-        (normal speed at 120 BPM) and each beat gives the motion a push."""
-        pos = self.beat_tracker.beats() if self.cfg.get("beat_motion", True) else None
+        (normal speed at 120 BPM) and each beat gives the motion a push. Only while Beat sync
+        is on, and only in its areas (see in_beat)."""
+        b = self.beat
+        on = b["on"] and self.cfg.get("beat_motion", True)  # XI Booking's Beat sync switch (or a scene) turns it on
+        pos = self.beat_tracker.beats() if on else None
         prev, self._beat_pos = self._beat_pos, pos
         if pos is None or prev is None:
             return dt
@@ -1104,6 +1107,10 @@ class Engine:
         if d < 0 or d > 2:  # a jump (deck change, long gap): don't lurch
             return dt
         return d * 60.0 / xi_beat.MOTION_REF_BPM
+
+    def in_beat(self, z):
+        b = self.beat
+        return b["on"] and (not b["areas"] or z["area"] in b["areas"])
 
     def beat_factor(self, z):
         """Brightness factor for beat sync (1 when off or the zone's area isn't in it)."""
@@ -1244,7 +1251,7 @@ class Engine:
         elif mode == "pattern":
             p = self._zone_source(z["id"], slot, ("pattern", look["pattern"]),
                                   lambda: xi_patterns.PATTERNS[look["pattern"]]())
-            p.step(self.pattern_dt if self.pattern_dt is not None else dt, look["speed"])
+            p.step(self.pattern_dt if self.pattern_dt is not None and self.in_beat(z) else dt, look["speed"])
             if p.grid:
                 v = p.render(rows, cols, look["scale"])
             else:
@@ -1375,8 +1382,10 @@ class Engine:
             self.pattern_dt = self.motion_dt(dt)
             if not self.test_mode and self.source:
                 try:
-                    frame = (self.source.render(dt, cfg, self.pattern_dt) if isinstance(self.source, PatternSource)
-                             else self.source.render(dt, cfg))
+                    follow_in_beat = any(self.in_beat(z) for z in cfg["zones"]
+                                         if z["enabled"] and z.get("look", {}).get("mode", "follow") == "follow")
+                    frame = (self.source.render(dt, cfg, self.pattern_dt if follow_in_beat else dt)
+                             if isinstance(self.source, PatternSource) else self.source.render(dt, cfg))
                     if cfg["grayscale"]:
                         frame = cv2.cvtColor(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
                     self.canvas = frame
@@ -1681,6 +1690,16 @@ def core_selftest():
     bt = [900.0]
     eng.beat_tracker = xi_beat.BeatTracker(clock=lambda: bt[0])
     eng._beat_pos = None
+    eng.beat = xi_beat.normalize_beat({"on": False})
+    eng.beat_tracker.feed(xi_beat.beat_packet(device=1, bpm=120))
+    bt[0] += 0.1
+    eng.motion_dt(0.05)
+    bt[0] += 0.1
+    assert eng.motion_dt(0.05) == 0.05, "Beat sync off in XI Booking: patterns move as before, even with the CDJs playing"
+    eng.beat = xi_beat.normalize_beat({"on": True, "areas": ["VIP"]})
+    assert eng.in_beat({"area": "VIP"}) and not eng.in_beat({"area": "Bar"}), "motion only in Beat sync's areas"
+    eng.beat_tracker = xi_beat.BeatTracker(clock=lambda: bt[0])
+    eng._beat_pos = None
     assert eng.motion_dt(0.05) == 0.05, "no CDJs playing: patterns move as before"
 
     def one_beat(bpm, steps=10):
@@ -1699,6 +1718,7 @@ def core_selftest():
     cfg["beat_motion"] = False
     assert eng.motion_dt(0.05) == 0.05, "Beat motion off: patterns move as before"
     cfg["beat_motion"] = True
+    eng.beat = dict(xi_beat.DEFAULT_BEAT)
     eng.beat_tracker = xi_beat.BeatTracker(clock=lambda: t0[0])
     assert normalize_config({"beat_motion": False})["beat_motion"] is False and normalize_config({})["beat_motion"] is True
     del cfg["zones"][-4:]
