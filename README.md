@@ -36,7 +36,7 @@ Install Python 3.10+ (tick **Add python.exe to PATH**), run `setup_windows.bat` 
 ## Using it
 
 - **Play tab:** drop `.mp4 / .mov / .gif` (looping video) or `.png / .jpg` (panning images) into `media\`, then press Rescan. Double-click a file to play it. This tab also has brightness, pan speed, pan direction and the video fit mode.
-- **Built-in patterns (◆):** listed at the top of the playlist. All are grayscale: Noise, Caustics, Plasma, Stripes, Diagonal Stripes, Row Cascade (offset), Row Cascade (random), Row Wave, Column Rain, Scanner, Ripples, Sparkle, Static and Breathe. The **Pattern speed** and **Pattern scale** sliders adjust them. Per-bulb patterns (cascades, rain, scanner, sparkle, static) draw at the first enabled zone's resolution, so each bulb gets a crisp value.
+- **Built-in patterns (◆):** listed at the top of the playlist. There are 30, all grayscale: Noise, Caustics, Plasma, Stripes, Diagonal Stripes, Row Cascade (offset and random), Row Wave, Column Rain, Scanner, Ripples, Sparkle, Static, Breathe, Fire, Aurora, Lava Lamp, Spiral, Tunnel, Radar Sweep, Checkerboard, Heartbeat, Twinkle, Theater Chase, Snake, Wipe, Bounce, Equalizer, Fireflies and Lightning (it flashes on purpose). On the ceiling array, Fire and Equalizer rise from both ends and meet in the middle. The **Pattern speed** and **Pattern scale** sliders adjust them. Per-bulb patterns (cascades, rain, scanner, sparkle, static) draw at the first enabled zone's resolution, so each bulb gets a crisp value.
 - **Adjust tab:** frame rate, master brightness (0 = black, 0.5 = unchanged, 1 = white; applied after contrast), **contrast**, grayscale, pattern speed and scale, pan speed and direction, video fit, and **Reset look**.
 - **Hue + Colour amount:** colours the source for zones with colour channels (RGB/RGBW pars, bars). Zones using `L` (the white main array) are never coloured and keep full brightness. Colour amount 0 means white, or the original colour when grayscale is off.
 - **Grayscale checkbox:** on by default. Converts every video and image to black and white before output and preview, to match the white-only bulbs.
@@ -59,6 +59,19 @@ Keys (while not typing in a field): `space` pause · `n`/`p` next/previous · `t
 
 **Settings → Phone control → Connect** shows a 6-digit code: type it in XI Booking under **Lighting → Setup**. From then on the PC follows XI Booking (scenes, live changes, dimmers, blackout, tonight's cues) and reports its zones and box health. It only calls out, so nothing is opened on the venue network; the PC needs internet on its second network port. Any change made on the PC switches it to **Local** until **Back to remote** (Areas tab) or **Take back control** in XI Booking. Cues fire on this PC's clock, so they still fire if the internet drops; the last state is saved and comes back after a restart. Scenes are edited in XI Booking once connected.
 
+XI Booking also sends the PC its light groups (**Lighting → Lights**), so new fixtures added there appear as zones by themselves. **Find boxes** there asks this PC to search the network for Art-Net boxes, **Test** and **Find and check** light one group or one light, and **Lighting → Setup** can start an update check. Scene changes arrive in under a second when the PC's internet is up.
+
+**Backup page on the staff Wi-Fi:** if the internet drops, phones on the venue's Wi-Fi can still change scenes at the address **Lighting → Setup** shows (port 8787, with the PIN set there). Windows has to allow port 8787 on that network.
+
+### Beat sync
+
+**Settings → Beat sync** listens to the CDJs (Pro DJ Link) and pulses the lights on the beat when Beat sync is on in XI Booking or in the scene. **Nudge** shifts it if it feels early or late. With **Patterns move with the beat** ticked, patterns also follow the tempo. The PC's lighting port needs a second address, 169.254.10.10 mask 255.255.0.0, to hear CDJs that have no address of their own, and rekordbox can't run on the same PC.
+
+### Lights flickering?
+
+1. Check the status line. **TWO SENDERS** means something else, often Resolume, is sending to the same box: close it. **BEAT SYNC (pulsing)** means the pulse is on purpose.
+2. Neither showing: suspect a DMX cable, a missing terminator, or bulbs that flicker when dimmed low. Raise the brightness and see if it stops.
+
 ### Adding more DMX lights
 
 Click **Add** and set the zone up for the fixture:
@@ -77,5 +90,6 @@ Layout letters: `L` luminance · `R G B W` colour · `A` amber · `D` fixed 255 
 - `xi_patterns.py`: built-in patterns
 - `xi_core.py`: engine (sources, zones, looks, scenes, Art-Net, box health). Running `python xi_core.py --headless` runs it without a window.
 - `xi_link.py`: the link to XI Booking (pairing, remote/local, cues).
+- `xi_beat.py`: beat sync. `xi_push.py`: instant changes from XI Booking. `xi_local.py`: the backup page. `xi_update.py`: the updater.
 - `CLAUDE.md`: technical guide (architecture, pipeline, build/update) for anyone or any AI working on the code
 - `xi_config.json`: your settings, created on first run (git-ignored)
