@@ -108,6 +108,16 @@ def download_and_verify(info, timeout=60):
     return new_exe
 
 
+def restart_env(env=None):
+    """The environment for relaunching the exe. A one-file exe leaves variables naming its temporary
+    folder; a relaunched copy that inherits them looks for that folder, which is gone once the old copy
+    has closed, and stops with "Failed to load Python DLL"."""
+    env = {k: v for k, v in (os.environ if env is None else env).items()
+           if not k.upper().startswith(("_PYI_", "_MEIPASS"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
 def install_and_restart(new_exe, cur=None, pids=None, relaunch=True):
     """Hand off to a batch script that swaps the exe once we exit, then relaunches it.
     The caller must quit the app straight after this returns.
@@ -141,7 +151,7 @@ goto copy
     for flags in (base | CREATE_BREAKAWAY_FROM_JOB, base):
         try:
             subprocess.Popen(["cmd", "/c", bat], creationflags=flags, close_fds=True,
-                             cwd=os.path.dirname(cur))
+                             cwd=os.path.dirname(cur), env=restart_env())
             return
         except OSError:
             continue
