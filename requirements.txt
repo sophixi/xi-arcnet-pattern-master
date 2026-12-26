@@ -1,4 +1,7 @@
-opencv-python-headless>=4.8
-numpy>=1.24
-certifi>=2024.2
-websocket-client>=1.7
+# Exact versions on purpose: every push to main builds the exe the lighting PC installs, so a new release of one of
+# these must never slip in untested. To update: change the numbers, run the self-test, open a PR.
+# numpy must stay 2 or newer (xi_patterns.py's clock relies on it).
+opencv-python-headless==5.1.0.95
+numpy==2.5.5
+certifi==2026.11.20
+websocket-client==1.9.2

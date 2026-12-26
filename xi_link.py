@@ -22,6 +22,7 @@ The network calls run on two background threads (syncs and "applied" on a fast o
 download never holds up a tap); everything that touches the engine runs on the main (Tk) thread through tick().
 """
 import datetime
+import email.utils
 import hashlib
 import json
 import os
@@ -50,6 +51,9 @@ DOWNLOAD_RETRY = 60.0
 SAFE_FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
 STATUS_EVERY = 30.0
 RETRY_AFTER_ERROR = 15.0
+MAX_REPORT_TRIES = 20     # XI Booking answered with an error this often: give that report up
+MAX_REPORTS = 50
+CLOCK_OFF = 5.0           # this PC's clock is trusted for cues when it's within this many seconds of XI Booking's
 TIMEOUT = 8.0
 
 
@@ -72,7 +76,7 @@ def _parse_time(s):
 
 
 class Link:
-    def __init__(self, cfg, engine, app_version="dev", now=time.time):
+    def __init__(self, cfg, engine, app_version="dev", now=time.time, mono=None):
         self.cfg = cfg
         self.engine = engine
         self.update_request = ""   # latest Check for update id from XI Booking
@@ -82,7 +86,10 @@ class Link:
         self._scan_started = ""
         self.scan_result = None    # what the last search found, sent with every status report
         self.app_version = app_version
-        self.now = now
+        self.now = now                 # this PC's clock, for cues
+        # for waiting and retrying: never jumps when Windows corrects the clock (tests pass one clock for both)
+        self.mono = mono or (time.monotonic if now is time.time else now)
+        self._server_clock = None      # (XI Booking's time, our mono() at that moment), from its last answer
         self.mode = "remote"           # or "local"
         self.state = "off"             # off | pairing | paired
         self.message = ""
@@ -97,9 +104,10 @@ class Link:
         self._results = queue.Queue()
         self.payload = cfg["link_cache"] or None
         self.version = ""
-        self.last_ok = 0.0
+        self.last_ok = -1e9
         self.fired = set()
         self._cue_check = now()        # cues before start-up never fire late
+        self._cue_mono = self.mono()
         self.on_change = None          # app hook: refresh screens after XI Booking changed something
         self._want = {}                # file name -> sha256 still to download into the media folder
         self._retry_at = {}            # file name -> time a failed download is tried again
@@ -113,11 +121,17 @@ class Link:
         self.applied_version = 0
         self.local_url = ""               # the local backup page's address (xi_local.py), for the status report
         self._local_seq = 0
-        self._local_pending = None        # a tap on the local page not yet recorded by XI Booking
+        # Cues fired and taps on the local page that XI Booking hasn't recorded yet, oldest first. Until it has them
+        # all, its state is older than what's on the lights, so nothing it sends is applied.
+        self._reports = []
+        self._report_n = 0                # how many there have been
+        self._sync_report_n = 0           # ... when the sync that's out was asked for
         self.push = xi_push.Push(self._push_auth, self._push_wake)
         if cfg["booking_token"]:
             self.state = "paired"
             if self.payload:
+                for k in ("test", "aiming"):  # setting-up steps from before the restart are over
+                    self.payload.pop(k, None)
                 self.apply(self.payload, first=True)
                 self.want_media(self.payload.get("media"))
                 self.push.configure(self.payload.get("push"))
@@ -148,7 +162,7 @@ class Link:
         if v <= self._state_version():
             return
         self._push_v = max(self._push_v, v)
-        self._push_until = self.now() + PUSH_RECHECK_FOR
+        self._push_until = self.mono() + PUSH_RECHECK_FOR
         self._start_sync(from_push=True)
 
     def _state_version(self):
@@ -162,9 +176,10 @@ class Link:
             if self._sync_busy:
                 self._sync_again = self._sync_again or from_push
                 return False
-            if self.state != "paired" or not self.cfg["booking_token"] or self._local_pending:
+            if self.state != "paired" or not self.cfg["booking_token"] or self._reports:
                 return False
             self._sync_busy = True
+            self._sync_report_n = self._report_n
         self._fast_jobs.put(("sync", ("GET", f"{DEVICE_PATH}?v={self.version}", None, self.cfg["booking_token"])))
         return True
 
@@ -176,13 +191,37 @@ class Link:
         req.add_header("User-Agent", f"XI-Pattern-Master/{self.app_version}")
         if token:
             req.add_header("Authorization", f"Bearer {token}")
+        asked = self.mono()
         try:
             with urllib.request.urlopen(req, timeout=TIMEOUT, context=https_context()) as r:
+                self._hear_clock(r.headers, asked)
                 return json.loads(r.read().decode() or "{}")
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 return {"unpaired": True}
             raise
+
+    def _hear_clock(self, headers, asked):
+        """Every answer carries XI Booking's time: cues fire by it when this PC's clock is wrong (it was 73 minutes
+        slow on Dec 25)."""
+        if headers.get("Age"):
+            return  # a stored copy: its time is old
+        try:
+            at = email.utils.parsedate_to_datetime(headers.get("Date") or "").timestamp()
+        except (TypeError, ValueError):
+            return
+        self._server_clock = (at + 0.5, (asked + self.mono()) / 2)  # the header is in whole seconds
+
+    def clock_error(self):
+        """Seconds this PC's clock is ahead of XI Booking's (negative = slow); 0 when not known."""
+        c = self._server_clock
+        return self.now() - (c[0] + self.mono() - c[1]) if c else 0.0
+
+    def cue_now(self, t=None):
+        """The time cues go by: this PC's clock, or XI Booking's when they disagree."""
+        t = self.now() if t is None else t
+        off = self.clock_error()
+        return t - off if abs(off) > CLOCK_OFF else t
 
     def _download(self, name, sha):
         """Fetch one uploaded picture into the media folder (background thread). Checked against its SHA-256, written
@@ -226,6 +265,7 @@ class Link:
     def want_media(self, items):
         """XI Booking's list of uploaded pictures: anything missing (or different) here is queued for download."""
         folder = self.engine.media_dir()
+        want = {}
         for it in items or []:
             if not isinstance(it, dict):
                 continue
@@ -233,10 +273,14 @@ class Link:
             ext = os.path.splitext(name)[1].lower()
             if not SAFE_FILE.match(name) or ext not in core.IMAGE_EXT | core.VIDEO_EXT or not re.fullmatch(r"[0-9a-f]{64}", sha):
                 continue
-            if int(it.get("size") or 0) > MAX_MEDIA_BYTES:
+            try:
+                if int(it.get("size") or 0) > MAX_MEDIA_BYTES:
+                    continue
+            except (TypeError, ValueError):
                 continue
             if self._file_sha(os.path.join(folder, name)) != sha:
-                self._want[name] = sha
+                want[name] = sha
+        self._want = want  # one deleted in XI Booking since is no longer asked for
 
     def _send(self, kind, *args):
         if kind == "applied":
@@ -249,6 +293,8 @@ class Link:
     def start_pairing(self):
         self.state = "pairing"
         self.pair_code = ""
+        self._pair_key = ""
+        self._pair_next = self.mono() + RETRY_AFTER_ERROR
         self.message = "Asking XI Booking for a code…"
         self._send("pair_start", "POST", PAIR_PATH, {})
 
@@ -263,6 +309,7 @@ class Link:
         self.cfg["link_cache"] = {}
         self.cfg["scenes_sent"] = False
         self.payload = None
+        self._reports.clear()
         self.state = "off"
         self.message = "Not connected to XI Booking."
 
@@ -296,18 +343,25 @@ class Link:
                     self._next_sync = 0  # a push came in while that sync was out: ask again straight away
             elif kind != "applied":
                 self._busy = False
-            changed |= self._handle(kind, res, err)
+            if kind == "sync" and err is None and (self._reports or self._sync_report_n != self._report_n):
+                # asked for before a cue or a tap that's on the lights now: applying it would undo that
+                self._next_sync = 0
+            else:
+                changed |= self._handle(kind, res, err)
             if kind == "sync" and self._next_sync == 0:
                 self._start_sync(from_push=True)
         self._run_scan()
-        t = self.now()
+        t = self.mono()
         if not self._busy:
-            if self.state == "pairing" and self._pair_key and t >= self._pair_next:
+            if self.state == "pairing" and not self._pair_key and t >= self._pair_next:
+                self.start_pairing()  # no answer the last time
+            elif self.state == "pairing" and self._pair_key and t >= self._pair_next:
                 self._send("pair_wait", "GET", f"{PAIR_PATH}?key={self._pair_key}")
             elif self.state == "paired":
-                if self._local_pending and t >= self._local_pending.get("next", 0):
-                    self._local_pending["next"] = t + RETRY_AFTER_ERROR
-                    self._send("local", "POST", DEVICE_PATH, {"localChange": self._local_pending["change"]}, self.cfg["booking_token"])
+                if self._reports and t >= self._reports[0]["next"]:
+                    r = self._reports[0]
+                    r["next"] = t + RETRY_AFTER_ERROR
+                    self._send(r["kind"], "POST", DEVICE_PATH, dict(r["body"]), self.cfg["booking_token"])
                 elif t >= self._next_status and (self._status_dirty or t - self._last_status_at() >= STATUS_EVERY):
                     self._next_status = t + 2
                     self._status_dirty = False  # anything that changes from here on goes in the next report
@@ -317,9 +371,9 @@ class Link:
                     if due:
                         self._downloading = due[0]
                         self._send("download", due[0], self._want[due[0]])
-        if self.state == "paired" and t >= self._next_sync and not self._local_pending:
+        if self.state == "paired" and t >= self._next_sync and not self._reports:
             self._start_sync()
-        changed |= self.fire_due_cues(t)
+        changed |= self.fire_due_cues(self.cue_now())
         return changed
 
     def _run_scan(self):
@@ -336,15 +390,39 @@ class Link:
     def _last_status_at(self):
         return getattr(self, "_status_at", 0.0)
 
+    def _report(self, kind, body, change=None):
+        """Something happened here that XI Booking must record before its state counts again."""
+        self._reports.append({"kind": kind, "body": body, "next": 0, "tries": 0, "change": change})
+        self._reports = self._reports[-MAX_REPORTS:]
+        self._report_n += 1
+
+    def _reported(self, err):
+        """XI Booking's answer to the oldest report."""
+        if not self._reports:
+            return
+        r = self._reports[0]
+        if err is not None:
+            answered = isinstance(err, urllib.error.HTTPError)
+            r["tries"] += 1 if answered else 0
+            if r["kind"] == "cue":
+                # Too late for "it fired just now". Sent again as a change made here at that moment, so XI Booking
+                # keeps it in order with anything changed since.
+                r["kind"], r["body"] = "local", {"localChange": r["change"]}
+            if not (answered and 400 <= err.code < 500) and r["tries"] < MAX_REPORT_TRIES:
+                return  # no internet, or XI Booking is having trouble: tried again
+        # recorded (or XI Booking knew of something newer, or can't take it): on to the next
+        self._reports.pop(0)
+        if not self._reports:
+            self._next_sync = 0  # its state is the truth again
+
     def _handle(self, kind, res, err):
-        t = self.now()
+        t = self.mono()
         if kind == "applied":
             return False  # best effort: the next status report carries the same
-        if kind == "local":
-            if err is None and isinstance(res, dict) and not res.get("unpaired") and not res.get("errors"):
-                # XI Booking recorded it (or knew of something newer): its state is the truth again
-                self._local_pending = None
-                self._next_sync = 0
+        if self.state == "off" or (kind in ("pair_start", "pair_wait") and self.state != "pairing"):
+            return False  # an answer to something asked before Disconnect or Cancel
+        if kind in ("local", "cue") and not (err is None and isinstance(res, dict) and res.get("unpaired")):
+            self._reported(err)
             return False
         if kind == "download":
             if err is None and res:
@@ -367,6 +445,8 @@ class Link:
             return True
         if res and res.get("unpaired"):
             self.message = "XI Booking no longer knows this PC. Connect it again from Settings."
+            self.push.stop()
+            self._reports.clear()
             self.cfg["booking_token"] = ""
             self.state = "off"
             return True
@@ -386,13 +466,15 @@ class Link:
                 self.pair_code = ""
                 self._pair_key = ""
                 self.version = ""
+                self.applied_version = 0  # another venue's count starts over
+                self._push_v = 0
+                self._reports.clear()
                 self._next_sync = 0
                 self._status_dirty = True
                 self.message = "Connected to XI Booking."
                 return True
             if st == "expired":
-                self.state = "off"
-                self.pair_code = ""
+                self.cancel_pairing()  # still connected with the old key, when there is one
                 self.message = "The code ran out. Press Connect again for a new one."
                 return True
             self._pair_next = t + 3
@@ -494,7 +576,7 @@ class Link:
         zones, changed = [], False
         for z in cfg["zones"]:
             if z.get("source") == "booking" and z["id"] not in want:
-                eng.fades.pop(z["id"], None)
+                eng.forget_zone(z["id"])
                 changed = True
                 continue
             if z["id"] in want:
@@ -550,7 +632,7 @@ class Link:
         return _parse_time((self.payload or {}).get("holdUntil"))
 
     def next_cue(self):
-        t = self.now()
+        t = self.cue_now()
         hold = self.hold_until()
         for at, c in self.cues():
             if at > t and (hold is None or at >= hold):
@@ -558,8 +640,12 @@ class Link:
         return None
 
     def fire_due_cues(self, t):
-        """Cues whose time has come since the last check fire here, on this PC's clock."""
+        """Cues whose time has come since the last check fire here. `t` is cue_now()."""
         since, self._cue_check = self._cue_check, t
+        m, before = self.mono(), self._cue_mono
+        self._cue_mono = m
+        if t - since > m - before + CLOCK_OFF:
+            since = t - (m - before)  # the clock was put right: what it jumped over didn't come due just now
         if self.state != "paired" or self.mode != "remote":
             return False
         hold = self.hold_until()
@@ -570,14 +656,27 @@ class Link:
                 if self.engine.apply_scene(c.get("sceneId", "")):
                     self.engine.blackout = False
                     fired = True
-                    self._send("cue", "POST", DEVICE_PATH, {"cueFired": c["id"]}, self.cfg["booking_token"])
+                    self._quick_before, self._quick_name = {}, None
+                    self._keep_scene(c.get("sceneId", ""))
+                    self._report("cue", {"cueFired": c["id"]},
+                                 self._change({"kind": "scene", "sceneId": c.get("sceneId", ""), "snap": False}))
         if fired:
             self._status_dirty = True
-            if self.payload:
-                self.payload["overrides"] = {}
             if self.on_change:
                 self.on_change()
         return fired
+
+    def _keep_scene(self, scene_id):
+        """A scene played here: the saved state says so too, for a restart or Back to remote before XI Booking has
+        recorded it."""
+        if self.payload:
+            sc = self.engine.scene(scene_id)
+            self.payload.update(sceneId=scene_id, overrides={}, blackout=False, sceneFade=None,
+                                **({"beat": dict(sc["beat"])} if sc and sc.get("beat") else {}))
+
+    def _change(self, what):
+        self._local_seq += 1
+        return {"at": _iso_now(), "id": f"{int(self.now())}-{self._local_seq}", "what": what}
 
     # ------------------------------------------------------------ the local backup page (xi_local.py) ----
     QUICK_COLOURS = [("Red", "#ff0000"), ("Amber", "#ff9a00"), ("Warm white", "#ffd9a0"), ("Blue", "#0010ff"),
@@ -620,8 +719,8 @@ class Link:
             return "#d6d3d1"
         return {
             "scenes": [{"id": sc["id"], "name": sc["name"], "swatch": swatch(sc),
-                        "strobe": any(core.normalize_look(lk).get("pattern") in ("Static", "Lightning") and lk.get("mode") == "pattern"
-                                      for lk in sc["looks"].values())} for sc in scenes],
+                        "strobe": any(core.is_strobe(core.normalize_look(lk)) for lk in sc["looks"].values())
+                        or xi_beat.is_flashing(sc.get("beat"))} for sc in scenes],
             "current": cfg["current_scene"],
             "quick": getattr(self, "_quick_name", None),
             "colours": [{"name": n, "color": c} for n, c in self._quick_colours()],
@@ -637,6 +736,7 @@ class Link:
         wait, so an older state from XI Booking never undoes the tap."""
         eng, cfg = self.engine, self.cfg
         kind = what.get("kind")
+        changed = {}  # zone id -> its look now
         if kind == "scene":
             sc = eng.scene(what.get("sceneId") or "")
             if not sc:
@@ -644,8 +744,7 @@ class Link:
             eng.apply_scene(sc["id"], 0.3 if what.get("snap") else None)
             eng.blackout = False
             self._quick_before, self._quick_name = {}, None
-            if self.payload:
-                self.payload["overrides"] = {}
+            self._keep_scene(sc["id"])
         elif kind == "colour":
             names = dict(self._quick_colours())
             if what.get("name") not in names:
@@ -657,6 +756,7 @@ class Link:
                 if self._colourable(z) and (target == "*" or (z["area"] or "Other") == target):
                     before.setdefault(z["id"], dict(z["look"]))
                     eng.set_look(i, look, 0.3)
+                    changed[z["id"]] = z["look"]
             self._quick_before, self._quick_name = before, what["name"]
             eng.blackout = False
         elif kind == "back":
@@ -665,8 +765,10 @@ class Link:
             for i, z in enumerate(cfg["zones"]):
                 if z["id"] in before:
                     eng.set_look(i, before[z["id"]], 0.3)
+                    changed[z["id"]] = z["look"]
                 elif sc and z["id"] in sc["looks"] and not before:
                     eng.set_look(i, sc["looks"][z["id"]], 0.3)
+                    changed[z["id"]] = z["look"]
             self._quick_before, self._quick_name = {}, None
             eng.blackout = False
         elif kind == "master":
@@ -675,10 +777,11 @@ class Link:
             eng.blackout = bool(what.get("on"))
         else:
             return False
-        self._local_seq += 1
-        change = {"at": _iso_now(), "id": f"{int(self.now())}-{self._local_seq}", "what": what}
+        if self.payload:  # the saved state, for a restart before XI Booking has recorded this
+            self.payload["overrides"] = {**(self.payload.get("overrides") or {}), **changed}
+            self.payload["master"], self.payload["blackout"] = cfg["master_level"], bool(eng.blackout)
         if self.state == "paired":
-            self._local_pending = {"change": change, "next": 0}
+            self._report("local", {"localChange": self._change(what)})
         self._status_dirty = True
         if self.on_change:
             self.on_change()
@@ -731,11 +834,14 @@ class Link:
             return "XI Booking: not connected"
         if self.state == "pairing":
             return f"XI Booking: waiting for code {self.pair_code[:3]} {self.pair_code[3:]}" if self.pair_code else "XI Booking: getting a code…"
-        online = self.now() - self.last_ok < 60
+        online = self.mono() - self.last_ok < 60
         mode = "LOCAL (XI Booking changes wait)" if self.mode == "local" else "remote"
         instant = "instant updates on" if self.push.connected else "instant updates off (checking every 10 s)"
         local = f" · local page {self.local_url}" if self.local_url else ""
-        return f"XI Booking: {'online' if online else 'offline, keeping last look'} · {mode} · {instant}{local}"
+        off = self.clock_error()
+        clock = (f" · this PC's clock is {round(abs(off) / 60) or 1} min {'fast' if off > 0 else 'slow'}: "
+                 "cues go by XI Booking's time") if abs(off) >= 45 else ""
+        return f"XI Booking: {'online' if online else 'offline, keeping last look'} · {mode} · {instant}{local}{clock}"
 
 
 def link_selftest():
@@ -799,8 +905,40 @@ def link_selftest():
     assert not link.fire_due_cues(clock[0])
     clock[0] = 1011.0
     assert link.fire_due_cues(clock[0]) and cfg["current_scene"] == "s2"
-    assert sent[-1][0] == "cue" and sent[-1][1][2] == {"cueFired": "c1"}
+    assert link.payload["sceneId"] == "s2", "a restart now comes back with the cue's scene"
     assert not link.fire_due_cues(1012.0)
+    # until XI Booking has recorded the cue, its older state is not applied (or the lights would jump back)
+    link._busy = False
+    link._next_status = clock[0] + 99
+    link.tick()
+    assert sent[-1][0] == "cue" and sent[-1][1][2] == {"cueFired": "c1"}
+    link._results.put(("sync", dict(payload, version="9.2", sceneId="s1"), None))
+    link.tick()
+    assert cfg["current_scene"] == "s2" and not link._start_sync()
+    link._busy = False
+    link._results.put(("cue", None, OSError("offline")))
+    link.tick()
+    assert len(link._reports) == 1, "no internet: kept"
+    clock[0] = 1030.0
+    link._next_status = clock[0] + 99
+    link._busy = False
+    link.tick()
+    assert sent[-1][0] == "local" and sent[-1][1][2]["localChange"]["what"] == {"kind": "scene", "sceneId": "s2", "snap": False}
+    link._handle("local", {"ok": True}, None)
+    assert not link._reports and link._next_sync == 0
+    # the PC's clock is 73 minutes slow: cues go by XI Booking's time, and what the first answer jumps over doesn't fire
+    link.payload["cues"].append({"id": "slow", "at": "1970-01-01T01:40:00Z", "sceneId": "s1", "label": "Late show"})  # 6000 s
+    link.payload["cues"].append({"id": "missed", "at": "1970-01-01T01:00:00Z", "sceneId": "s1", "label": "Before"})   # 3600 s
+    link._hear_clock({"Date": "Thu, 01 Jan 1970 01:30:10 GMT"}, clock[0])                                             # 5410 s
+    assert abs(link.clock_error() + 4380.5) < 1 and "73 min slow" in link.summary(), link.summary()
+    assert not link.fire_due_cues(link.cue_now()), "a cue the clock jumped over doesn't fire"
+    clock[0] += 600
+    assert link.fire_due_cues(link.cue_now()) and cfg["current_scene"] == "s1"
+    link._reports.clear()
+    link._server_clock = None
+    link._cue_check, clock[0] = 1012.0, 1012.0
+    link._cue_mono = 1012.0
+    cfg["current_scene"] = "s2"
     link.payload["holdUntil"] = "1970-01-01T00:20:00Z"
     link.payload["cues"].append({"id": "c2", "at": "1970-01-01T00:17:00Z", "sceneId": "s1", "label": "Held"})
     assert not link.fire_due_cues(1021.0), "held cues don't fire"
@@ -943,14 +1081,14 @@ def link_selftest():
     assert "Bar" in snap["targets"]
     link3.state = "paired"
     assert link3.apply_local({"kind": "scene", "sceneId": "s1", "snap": True}) and cfg["current_scene"] == "s1"
-    assert link3._local_pending and not link3._start_sync()
+    assert link3._reports and not link3._start_sync()
     sent3.clear()
     link3._busy = False
     link3._next_status = clock[0] + 99
     link3.tick()
     assert sent3 and sent3[-1][0] == "local" and sent3[-1][1][2]["localChange"]["what"] == {"kind": "scene", "sceneId": "s1", "snap": True}
     link3._handle("local", {"ok": True}, None)
-    assert link3._local_pending is None and link3._next_sync == 0
+    assert not link3._reports and link3._next_sync == 0
     # quick colour on one area, then Back to scene puts back what it had
     bar_i = [z["id"] for z in cfg["zones"]].index("bar")
     eng.set_look(bar_i, {"mode": "solid", "color": "#123456"})
@@ -965,4 +1103,23 @@ def link_selftest():
     assert eng.blackout
     assert not link3.apply_local({"kind": "scene", "sceneId": "nope"})
     eng.blackout = False
+    # several taps while the internet is down are all recorded, in order; one XI Booking can't take is given up
+    assert [r["body"]["localChange"]["what"]["kind"] for r in link3._reports] == ["colour", "back", "master", "blackout"]
+    link3._handle("local", None, OSError("offline"))
+    assert len(link3._reports) == 4
+    link3._handle("local", None, urllib.error.HTTPError("", 400, "Bad request", None, None))
+    assert len(link3._reports) == 3
+    assert link3.payload["master"] == 0.4 and link3.payload["blackout"] is True
+    # a new code that runs out leaves the PC connected as it was; a late answer after Cancel is ignored
+    link3.start_pairing()
+    link3._handle("pair_start", {"key": "k" * 32, "code": "654321"}, None)
+    link3._handle("pair_wait", {"state": "expired"}, None)
+    assert link3.state == "paired" and "ran out" in link3.message
+    link3._handle("pair_start", {"key": "k" * 32, "code": "111111"}, None)
+    assert link3.pair_code == ""
+    # after Disconnect, an answer that was on its way changes nothing
+    link3.unpair()
+    assert not link3._handle("sync", dict(payload, version="40.1"), None) and cfg["link_cache"] == {}
+    assert core.is_strobe(core.normalize_look({"mode": "pattern", "pattern": "Theater Chase", "speed": 2}))
+    assert not core.is_strobe(core.normalize_look({"mode": "pattern", "pattern": "Theater Chase"}))
     print("link selftest ok")

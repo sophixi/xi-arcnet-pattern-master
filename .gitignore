@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 xi_config.json
+xi_config.json.*
 xi_config.json.tmp
 media/*
 !media/.gitkeep
