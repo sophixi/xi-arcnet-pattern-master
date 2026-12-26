@@ -18,6 +18,7 @@ import os
 import socket
 import struct
 import sys
+import threading
 import time
 import uuid
 
@@ -555,6 +556,39 @@ def parse_artpoll_merging(pkt):
     return out
 
 
+SCAN_SECONDS = 5.0             # how long Find boxes listens for answers
+SCAN_ASK_AT = (0.0, 1.5, 3.0)  # it asks three times: UDP can drop one, and boxes wait up to a second to answer
+
+
+def parse_box(pkt, sender=""):
+    """Everything Find boxes shows about one box, from an ArtPollReply. None for anything else, and for other
+    lighting programs answering the poll (a style that isn't "node" and no DMX outputs)."""
+    got = parse_artpoll_reply(pkt)
+    if not got:
+        return None
+    ip = got[0] if got[0] != "0.0.0.0" else sender
+    outputs = parse_artpoll_outputs(pkt)
+    style = pkt[200] if len(pkt) > 200 else 0
+    if not ip or (style != 0 and not outputs):
+        return None
+    return {
+        "ip": ip,
+        "name": got[1][:18],
+        "longName": pkt[44:108].split(b"\x00")[0].decode("ascii", "replace").strip()[:64],
+        "outputs": outputs,
+        "rdm": bool(pkt[23] & 0x02),  # Status1 bit 1: the box can do RDM
+        "mac": pkt[201:207].hex() if len(pkt) >= 207 and any(pkt[201:207]) else "",
+    }
+
+
+def local_addresses():
+    """This PC's IPv4 addresses, without 127.x. An unplugged port has none on Windows."""
+    try:
+        return [a for a in dict.fromkeys(socket.gethostbyname_ex(socket.gethostname())[2]) if not a.startswith("127.")]
+    except OSError:
+        return []
+
+
 class NodeWatcher:
     """Asks each Art-Net box "are you there?" (ArtPoll) and records which ones answer.
 
@@ -569,6 +603,7 @@ class NodeWatcher:
         self.last_poll = -1e9
         self.merge_seen = {}  # (ip, port address) -> last time the box said that output is merging
         self.out_seen = {}    # (ip, port address) -> last time the box said one of its outputs is set to it
+        self.scan = None      # Find boxes while it runs (start_scan)
         try:
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -589,6 +624,7 @@ class NodeWatcher:
                 pkt, addr = self.sock.recvfrom(1024)
             except (BlockingIOError, OSError):
                 break
+            self._scan_heard(pkt, addr[0])
             got = parse_artpoll_reply(pkt)
             if got:
                 ip = got[0] if got[0] in ips else addr[0]
@@ -606,6 +642,99 @@ class NodeWatcher:
                     self.asked.setdefault(ip, now)
                 except OSError:
                     pass
+
+    # ---- Find boxes: ask the whole network, not only the boxes this app already sends to ----
+    def start_scan(self, scan_id, ips, addresses=local_addresses):
+        """Broadcast "who's there?" and collect answers for SCAN_SECONDS. scan_tick() runs it; it never blocks, so
+        the lights keep their frame rate."""
+        self._close_scan()
+        sc = {"id": scan_id, "ips": list(ips), "found": {}, "asked": 0, "start": None, "socks": [], "sent": False,
+              "addrs": None, "error": "" if self.ok else "port 6454 is in use by another program on the lighting PC"}
+        self.scan = sc
+
+        def look_up():  # a name lookup can take a moment: never on the thread that sends the lights
+            sc["addrs"] = addresses()
+
+        threading.Thread(target=look_up, daemon=True).start()
+
+    def _close_scan(self):
+        for s in (self.scan or {}).get("socks", []):
+            s.close()
+        self.scan = None
+
+    def _scan_heard(self, pkt, sender):
+        sc = self.scan
+        box = parse_box(pkt, sender) if sc else None
+        if not box or box["ip"] in (sc["addrs"] or []):
+            return
+        b = sc["found"].setdefault(box["ip"], {**box, "outputs": set(), "macs": set()})
+        b["outputs"].update(box["outputs"])  # a box with many outputs answers once per four
+        b["rdm"] = b["rdm"] or box["rdm"]
+        if box["mac"]:
+            b["macs"].add(box["mac"])
+
+    def _scan_ask(self, sc):
+        # The 2.x broadcast leaves by the lighting port. 255.255.255.255 from each of the PC's addresses also reaches
+        # a box still on its factory address (Windows would otherwise send it out of one port only).
+        targets = [(self.sock, "2.255.255.255"), (self.sock, "255.255.255.255")] + [(self.sock, ip) for ip in sc["ips"]]
+        targets += [(s, "255.255.255.255") for s in sc["socks"]]
+        for sock, ip in targets:
+            try:
+                sock.sendto(artpoll_packet(), (ip, self.port))
+                sc["sent"] = True
+            except OSError:
+                pass
+
+    def scan_tick(self, now=None):
+        """Moves a running scan along. Returns its result once, when it finishes; None otherwise."""
+        sc = self.scan
+        if not sc:
+            return None
+        now = time.monotonic() if now is None else now
+        if sc["start"] is None:
+            sc["start"] = now
+        if not sc["error"]:
+            if sc["addrs"] is None and now - sc["start"] < 3:
+                return None  # still looking up this PC's addresses
+            if "from" not in sc:
+                sc["from"] = now
+                sc["addrs"] = sc["addrs"] or []
+                for a in sc["addrs"]:
+                    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    try:
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                        s.setblocking(False)
+                        s.bind((a, 0))
+                        sc["socks"].append(s)
+                    except OSError:
+                        s.close()
+            for s in sc["socks"]:  # a few boxes answer the port that asked instead of 6454
+                for _ in range(16):
+                    try:
+                        pkt, addr = s.recvfrom(1024)
+                    except (BlockingIOError, OSError):
+                        break
+                    self._scan_heard(pkt, addr[0])
+            t = now - sc["from"]
+            if sc["asked"] < len(SCAN_ASK_AT) and t >= SCAN_ASK_AT[sc["asked"]]:
+                sc["asked"] += 1
+                self._scan_ask(sc)
+            if t < SCAN_SECONDS:
+                return None
+            if not sc["sent"]:
+                sc["error"] = "the lighting PC couldn't send on any network port"
+        addrs = sc["addrs"] or []
+        out = {
+            "id": sc["id"],
+            "error": sc["error"],
+            # does this PC have an address on the lighting network? None = couldn't tell
+            "onNetwork": any(a.startswith("2.") for a in addrs) if addrs else None,
+            "boxes": [{"ip": b["ip"], "name": b["name"], "longName": b["longName"], "rdm": b["rdm"],
+                       "outputs": [fmt_port(a) for a in sorted(b["outputs"])][:32], "shared": len(b["macs"]) > 1}
+                      for b in sorted(sc["found"].values(), key=lambda b: tuple(int(n) for n in b["ip"].split(".")))][:32],
+        }
+        self._close_scan()
+        return out
 
     def status(self, ip, now=None):
         """"answering", "not answering" or "unknown"."""
@@ -642,6 +771,7 @@ class NodeWatcher:
         return {ip: sorted(v) for ip, v in out.items()}
 
     def close(self):
+        self._close_scan()
         if self.ok:
             self.sock.close()
 
@@ -1756,6 +1886,44 @@ def core_selftest():
     rep_box = w.box_report("127.0.0.1", now=200.0)
     assert rep_box["outputs"] == ["0:3:0", "0:3:1", "0:3:2", "0:3:3"] and rep_box["merging"] == ["0:3:1", "0:3:3"], rep_box
     assert w.box_report("127.0.0.1", now=260.0)["outputs"] == []
+
+    # Find boxes: a box nobody told this app about, its outputs over two replies, RDM, and its own address left out
+    def scan(replies, addrs, **k):
+        w.start_scan("s1", [], addresses=lambda: addrs)
+        for _ in range(200):
+            if w.scan["addrs"] is not None:
+                break
+            time.sleep(0.01)
+        assert w.scan_tick(now=300.0) is None
+        for r in replies:
+            w._scan_heard(bytes(r), "2.0.0.50")
+        assert w.scan_tick(now=304.0) is None and w.scan["asked"] == 2
+        res = w.scan_tick(now=305.1)
+        assert w.scan is None and w.scan_tick(now=306.0) is None, "a finished scan reports once"
+        return res
+
+    box = bytearray(rep)
+    box[10:14] = bytes([2, 0, 0, 108])
+    box[23] = 0x02
+    box[44:54] = b"STAGE NODE"
+    box[201:207] = bytes([1, 2, 3, 4, 5, 6])
+    more = bytearray(box)
+    more[190:194] = bytes([4, 5, 6, 7])
+    own = bytearray(box)
+    own[10:14] = bytes([2, 0, 0, 10])
+    other_app = bytearray(box)          # Resolume and friends answer polls too: a controller with no outputs
+    other_app[10:14] = bytes([2, 0, 0, 77])
+    other_app[174:178], other_app[200] = bytes(4), 1
+    r = scan([box, more, own, other_app, b"junk"], ["2.0.0.10"])
+    assert [b["ip"] for b in r["boxes"]] == ["2.0.0.108"] and r["onNetwork"] is True and r["id"] == "s1", r
+    b = r["boxes"][0]
+    assert b["outputs"] == [f"0:3:{i}" for i in range(8)] and b["rdm"] and not b["shared"] and b["longName"] == "STAGE NODE", b
+    twin = bytearray(box)
+    twin[23], twin[206] = 0, 9          # a second box on the same address
+    assert scan([box, twin], ["2.0.0.10"])["boxes"][0]["shared"]
+    r = scan([], ["192.168.1.20"])
+    assert r["boxes"] == [] and r["onNetwork"] is False, r
+    assert scan([], [])["onNetwork"] is None
     w.close()
     xi_beat.beat_selftest()
     print("core selftest ok")
