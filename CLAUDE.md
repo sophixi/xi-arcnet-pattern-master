@@ -148,9 +148,22 @@ Saving is debounced (600ms) and atomic (write to `.tmp`, then `os.replace`).
 - Commit as `sophixi <sophi@outland.club>`.
 - Don't run Resolume Arena and this app against the same node at the same time. Both send to 2.0.0.200.
 
+## Reliability rules (Dec 26 bug hunt)
+
+- **Pattern clocks are `np.float64`** (`Pattern.t`). With a plain Python float numpy 2 works in 32 bits, and a pattern that had run for days stuttered: at three days Ripples, Tunnel and Row Wave froze on a third of the frames, then jumped two. A restart hid it, so testing from zero never showed it. Test long runs by stepping a pattern to 3 days first. Needs numpy 2 or newer.
+- **Universes let go dark.** Boxes hold the last frame. When no zone uses a universe any more (removed, switched off, moved), `Engine.tick` sends it zeros `RELEASE_FRAMES` (3) times, then stops. A universe that got shorter keeps its old length.
+- **Look changes keep moving** (`set_look`): the same pattern or words with other settings carry on where they were; the same video or picture keeps its one source and only its brightness fades. A missing media file is tried again every 3 s, not on every frame.
+- **Reports to XI Booking** (`Link._reports`): a cue that fired and every tap on the local page wait in order until XI Booking has recorded them, and nothing it sends is applied until then. A cue that couldn't be reported at once goes as a `localChange` (scene) with its real time. Before this, a cue that fired while the internet was out was undone when it came back.
+- **Cue time** (`cue_now`): XI Booking's clock (the Date of its answers) when this PC's is more than 5 s off; the status line says how far off. Waiting and retrying use `mono()`, never the wall clock.
+- **Settings file:** each good start copies it to `xi_config.json.backup`; a damaged one is kept as `.damaged` and the backup is used. Importing a file that isn't ours changes nothing.
+- **Nudge** moves the flash itself (`BeatTracker._place`), later or earlier.
+- **Updates:** a failed download or self-test is tried 3 times that day, 30 minutes apart, then the next day.
+- **Versions are pinned** in requirements.txt and the workflow. Pull requests run the self-test on Linux and Windows (`test.yml`); only a push to main builds and publishes.
+
 ## Troubleshooting flicker (Dec 15)
 
 Reported: "lights are flickering and not smooth anymore". Findings:
+- **Dec 26: a second cause was found, in the patterns after all**: they stuttered once the app had run for days (see Reliability rules). The check below started every pattern from zero, so it missed it.
 - **The engine output and frame timing are the same as the smooth Dec 2 build.** I replayed all smooth patterns at a fixed 60fps and compared every DMX value frame by frame. Both builds gave identical values, with no up-down flicker events and a steady frame interval (sd about 0.5ms). Don't "fix" the pattern maths.
 - **Most likely cause: two Art-Net senders** to 2.0.0.200, either Resolume or a second copy of this app. The node mixes them (HTP, or the latest packet wins), and the output flips between two pictures.
   - The app now has a **single-instance guard** (`single_instance()`: a Windows named mutex `Local\XIPatternMaster`, or a localhost port 47391 elsewhere). It's released when the process exits, so the updater's relaunch still works.

@@ -15,6 +15,7 @@ import copy
 import json
 import re
 import os
+import shutil
 import socket
 import struct
 import sys
@@ -330,6 +331,15 @@ def is_white_only(layout):
     return not any(ch in layout for ch in "RGBWA")
 
 
+def is_strobe(look):
+    """The look flashes (same rule as XI Booking's src/lib/lighting.ts isStrobe)."""
+    if look["mode"] != "pattern" or look["level"] == 0:
+        return False
+    if look["pattern"] in ("Static", "Lightning"):
+        return True
+    return look["pattern"] in ("Sparkle", "Scanner", "Theater Chase", "Heartbeat") and look["speed"] >= 2
+
+
 def area_names(zones):
     """Areas in zone order, each once ("" = zones with no area)."""
     seen = []
@@ -447,14 +457,52 @@ def normalize_config(c):
     return out
 
 
-def load_config(path):
-    if os.path.exists(path):
+BAD_CONFIG = (ValueError, TypeError, AttributeError, KeyError)  # what a damaged settings file can raise
+
+
+def read_config(path):
+    """A settings file, checked. Raises when it can't be read or isn't one of ours."""
+    for wait in (0.2, 0.5, 1.0, None):  # another program (antivirus) can hold the file for a moment
         try:
             with open(path, "r", encoding="utf-8") as f:
-                return normalize_config(json.load(f))
-        except (OSError, ValueError) as e:
-            print(f"config error ({e}); using defaults", file=sys.stderr)
+                raw = json.load(f)
+            break
+        except FileNotFoundError:
+            raise
+        except OSError:
+            if wait is None:
+                raise
+            time.sleep(wait)
+    if not isinstance(raw, dict) or not set(raw) & set(DEFAULT_CONFIG) or not isinstance(raw.get("zones", []), list):
+        raise ValueError("not an XI Pattern Master settings file")
+    return normalize_config(raw)
+
+
+def load_config(path):
+    """The app's settings. A copy of the last good file is kept beside it (.backup), and used when the file is
+    damaged (the PC lost power while saving): starting from nothing would lose the zones and the XI Booking key. The
+    damaged file is kept as .damaged."""
+    if not os.path.exists(path):
+        return normalize_config({})
+    try:
+        cfg = read_config(path)
+        _copy(path, path + ".backup")
+        return cfg
+    except (OSError, *BAD_CONFIG) as e:
+        print(f"config error ({e}); trying the backup", file=sys.stderr)
+        _copy(path, path + ".damaged")
+    try:
+        return read_config(path + ".backup")
+    except (OSError, *BAD_CONFIG) as e:
+        print(f"no usable backup ({e}); using defaults", file=sys.stderr)
     return normalize_config({})
+
+
+def _copy(src, dst):
+    try:
+        shutil.copyfile(src, dst)
+    except OSError as e:
+        print(f"couldn't copy {os.path.basename(src)}: {e}", file=sys.stderr)
 
 
 def save_config(cfg, path):
@@ -474,17 +522,21 @@ def split_port(addr):
     return (addr >> 8) & 0x7F, (addr >> 4) & 0x0F, addr & 0x0F
 
 
+BIND_RETRY = 5.0        # seconds between tries at a local address that isn't there yet
+
+
 class ArtNetSender:
     def __init__(self, bind_ip=""):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         self.bind_ip = ""
+        self.retry_bind_at = None
         self.rebind(bind_ip)
         self.seq = 1
         self.errors = {}
 
     def rebind(self, bind_ip):
-        if bind_ip == self.bind_ip:
+        if bind_ip == self.bind_ip and (self.retry_bind_at is None or time.monotonic() < self.retry_bind_at):
             return
         self.sock.close()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -492,8 +544,12 @@ class ArtNetSender:
         if bind_ip:
             try:
                 self.sock.bind((bind_ip, 0))
-            except OSError as e:
+                self.retry_bind_at = None
+            except OSError as e:  # the lighting port isn't up yet (the PC just started, cable out): try again soon
                 print(f"can't bind {bind_ip}: {e}", file=sys.stderr)
+                self.retry_bind_at = time.monotonic() + BIND_RETRY
+        else:
+            self.retry_bind_at = None
         self.bind_ip = bind_ip
 
     def send(self, ip, port_addr, data):
@@ -1176,6 +1232,16 @@ def fmt_port(a):
 
 
 # ---------------------------------------------------------------- engine ----
+MEDIA_RETRY = 3.0       # seconds before a missing or broken media file is tried again
+RELEASE_FRAMES = 3      # dark frames sent to a universe no zone uses any more (UDP can drop one)
+
+
+def same_content(a, b):
+    """Two looks that show the same thing with other settings (brightness, colour, speed)."""
+    key = {"pattern": "pattern", "draw": "pixels", "media": "media"}.get(a["mode"])
+    return bool(key) and a["mode"] == b["mode"] and a[key] == b[key]
+
+
 class Engine:
     def __init__(self, cfg, base_dir="."):
         self.cfg = cfg
@@ -1200,6 +1266,9 @@ class Engine:
         self.test_zone = None     # index: "Test this zone" lights only that zone with the test grid
         self.zone_src = {}        # (zone id, slot) -> (key, pattern or media source)
         self.fades = {}           # zone id -> {"from": look, "t": seconds done, "dur": seconds}
+        self.bad_media = {}       # path -> when to try a missing or broken file again (monotonic seconds)
+        self.live = {}            # (ip, port address) -> channels this app has been sending there
+        self.releasing = {}       # universes no zone uses any more: (ip, port address) -> dark frames still to send
         self.nodes = NodeWatcher()
         self.clock = time.time    # wall clock for XI Booking's Test and aim pad (seconds)
         # {"zone", "id", "start", "until", "light", "channel"}: Lights → Test on XI Booking. light None = each in turn
@@ -1228,6 +1297,7 @@ class Engine:
         (normal speed at 120 BPM) and each beat gives the motion a push. Only while Beat sync
         is on, and only in its areas (see in_beat)."""
         b = self.beat
+        self.beat_tracker.nudge = self.cfg.get("beat_nudge_ms", 0) / 1000.0
         on = b["on"] and self.cfg.get("beat_motion", True)  # XI Booking's Beat sync switch (or a scene) turns it on
         pos = self.beat_tracker.beats() if on else None
         prev, self._beat_pos = self._beat_pos, pos
@@ -1247,7 +1317,6 @@ class Engine:
         b = self.beat
         if not b["on"] or (b["areas"] and z["area"] not in b["areas"]):
             return 1.0
-        self.beat_tracker.nudge = self.cfg.get("beat_nudge_ms", 0) / 1000.0
         return xi_beat.beat_level(b, self.beat_tracker.phase(b["bar"]))
 
     def aims_for(self, z, look, dt):
@@ -1316,6 +1385,7 @@ class Engine:
         return f if os.path.isabs(f) else os.path.join(self.base_dir, f)
 
     def rescan(self):
+        self.bad_media.clear()
         cur = self.playlist[self.index] if self.playlist else None
         self.playlist = [PATTERN_PREFIX + n for n in xi_patterns.PATTERNS] + scan_media(self.media_dir())
         if cur in self.playlist:
@@ -1399,6 +1469,8 @@ class Engine:
             grid = np.clip(hi * v + 0.5, 0, 255).astype(np.uint8)
         else:  # media
             path = os.path.join(self.media_dir(), look["media"]) if look["media"] else ""
+            if time.monotonic() < self.bad_media.get(path, 0.0):
+                return np.zeros((rows, cols, 3), np.uint8)
             try:
                 still = os.path.splitext(path)[1].lower() in IMAGE_EXT and look["speed"] <= 0
                 if still:
@@ -1412,6 +1484,7 @@ class Engine:
                     grid = cv2.resize(frame, (cols, rows), interpolation=cv2.INTER_AREA)
             except Exception as e:  # missing file etc: dark, show keeps running
                 self.error = f"{z['name']}: {e}"
+                self.bad_media[path] = time.monotonic() + MEDIA_RETRY  # not on every frame: opening is slow
                 return np.zeros((rows, cols, 3), np.uint8)
         if look["level"] < 1.0:
             grid = (grid.astype(np.float32) * look["level"]).astype(np.uint8)
@@ -1421,16 +1494,38 @@ class Engine:
         """Change one zone's look, fading from the old one over `fade` seconds."""
         z = self.cfg["zones"][zone_index]
         new = normalize_look(look)
-        if new == z["look"]:
+        old = z["look"]
+        if new == old:
             return
+        zid = z["id"]
+        self.drop_source(zid, "old")  # from a fade that hadn't finished
+        self.fades.pop(zid, None)
         if fade > 0:
-            old_key = self.zone_src.pop((z["id"], "cur"), None)
-            if old_key:
-                self.zone_src[(z["id"], "old")] = old_key
-            self.fades[z["id"]] = {"from": z["look"], "t": 0.0, "dur": float(fade)}
-        else:
-            self.fades.pop(z["id"], None)
+            fd = {"from": old, "t": 0.0, "dur": float(fade)}
+            cur = self.zone_src.get((zid, "cur"))
+            if cur and same_content(old, new) and old["mode"] == "media":
+                # the same video or picture keeps playing (it can't play twice at once): only its brightness fades
+                fd["level_only"] = True
+            elif cur:
+                # the old look plays on while it fades out. The same pattern or words in other settings carry on from
+                # where they are, instead of starting again at every nudge of a slider.
+                self.zone_src[(zid, "old")] = self.zone_src.pop((zid, "cur"))
+                if same_content(old, new):
+                    self.zone_src[(zid, "cur")] = copy.deepcopy(cur)
+            self.fades[zid] = fd
         z["look"] = new
+
+    def drop_source(self, zid, slot):
+        src = self.zone_src.pop((zid, slot), None)
+        if src and hasattr(src[1], "close"):
+            src[1].close()
+
+    def forget_zone(self, zid):
+        """A zone is gone: let go of its files and what was remembered about it."""
+        for slot in ("cur", "old"):
+            self.drop_source(zid, slot)
+        for d in (self.fades, self.relay_state, self.sweep_t):
+            d.pop(zid, None)
 
     def scene(self, scene_id):
         return next((sc for sc in self.cfg["scenes"] if sc["id"] == scene_id), None)
@@ -1466,15 +1561,21 @@ class Engine:
         """The zone's grid after its look, any fade, trim and dimmers."""
         zid = z["id"]
         fd = self.fades.get(zid)
-        grid = self.render_look(z, z["look"], "cur", dt)
+        look = z["look"]
+        if fd and fd.get("level_only"):
+            fd["t"] += dt
+            k = min(1.0, fd["t"] / fd["dur"])
+            look = dict(look, level=fd["from"]["level"] + (look["level"] - fd["from"]["level"]) * k)
+            if k >= 1.0:
+                self.fades.pop(zid, None)
+            fd = None
+        grid = self.render_look(z, look, "cur", dt)
         if fd:
             fd["t"] += dt
             k = min(1.0, fd["t"] / fd["dur"]) if fd["dur"] > 0 else 1.0
             if k >= 1.0:
                 self.fades.pop(zid, None)
-                old = self.zone_src.pop((zid, "old"), None)
-                if old and hasattr(old[1], "close"):
-                    old[1].close()
+                self.drop_source(zid, "old")
             else:
                 prev = self.render_look(z, fd["from"], "old", dt).astype(np.float32)
                 grid = (prev + (grid.astype(np.float32) - prev) * k + 0.5).astype(np.uint8)
@@ -1579,6 +1680,21 @@ class Engine:
             for v in buffers.values():
                 v[0][:] = bytes(512)
                 v[1] = 512
+        else:
+            for key, entry in buffers.items():
+                # a universe that got shorter keeps its old length, so the channels nobody uses now go dark
+                entry[1] = self.live[key] = max(entry[1], self.live.get(key, 0))
+            # A box holds the last frame it was sent. When the last zone on a universe is removed, switched off or
+            # moved, send that universe dark a few times, or its lights would stay lit as they were.
+            for key in [k for k in self.live if k not in buffers]:
+                self.releasing[key] = [self.live.pop(key), RELEASE_FRAMES]
+            for key in list(self.releasing):
+                used, left = self.releasing[key]
+                if key in buffers or left <= 0:
+                    del self.releasing[key]
+                    continue
+                self.net.send(*key, bytes(used))
+                self.releasing[key] = [used, left - 1]
         for (ip, addr), (buf, used) in buffers.items():
             self.net.send(ip, addr, bytes(buf[:used]))
         self.net.end_frame()
@@ -1686,6 +1802,67 @@ def core_selftest():
     assert cfg["zones"][2]["look"]["mode"] == "pattern", "zones a scene doesn't name keep their look"
     snap = eng.capture_scene("Now")
     assert snap["looks"][cfg["zones"][1]["id"]]["color"] == "#ff0000"
+
+    # changing only a pattern's brightness or colour during a fade keeps it moving from where it was
+    eng.set_look(2, {"mode": "pattern", "pattern": "Snake"})
+    for _ in range(20):
+        eng.tick(0.05)
+    eng.set_look(2, {"mode": "pattern", "pattern": "Snake", "color": "#ff0000"}, 0.3)
+    assert abs(eng.zone_src[(cfg["zones"][2]["id"], "cur")][1].t - 1.0) < 1e-6
+    eng.set_look(2, {"mode": "off"})
+    assert not eng.fades and (cfg["zones"][2]["id"], "old") not in eng.zone_src
+    # the same picture at another brightness: one source, its brightness fades
+    eng.set_look(0, {"mode": "media", "media": "logo.png", "speed": 1})
+    eng.tick(0.05)
+    src = eng.zone_src[(z0["id"], "cur")][1]
+    eng.set_look(0, {"mode": "media", "media": "logo.png", "speed": 1, "level": 0.0}, 1.0)
+    eng.tick(0.5)
+    assert eng.zone_src[(z0["id"], "cur")][1] is src and 100 < int(eng.zone_grids[0].max()) < 155
+    eng.tick(0.6)
+    assert int(eng.zone_grids[0].max()) == 0 and not eng.fades
+    eng.set_look(0, {"mode": "follow"})
+
+    # a pattern that has run for days moves as smoothly as a new one
+    for name in ("Ripples", "Stripes", "Row Wave", "Tunnel"):
+        p = xi_patterns.PATTERNS[name]()
+        p.step(1.0, 3 * 86400)
+        frames = []
+        for _ in range(30):
+            p.step(1 / 60, 1.0)
+            frames.append(np.array(p.render(12, 35, 1.0)))
+        assert all(np.abs(a - b).max() > 0 for a, b in zip(frames, frames[1:])), f"{name} stutters after three days"
+
+    # a universe no zone uses any more is sent dark a few times (boxes hold the last frame), then left alone
+    sent, real_send = [], eng.net.send
+    eng.net.send = lambda ip, addr, data: sent.append((addr, bytes(data)))
+    white = cfg["zones"][3]
+    eng.set_look(3, {"mode": "solid"})
+    eng.tick(0.05)
+    assert any(a == 2 and max(data) == 255 for a, data in sent)
+    white["enabled"] = False
+    sent.clear()
+    for _ in range(6):
+        eng.tick(0.05)
+    dark = [data for a, data in sent if a == 2]
+    assert len(dark) == RELEASE_FRAMES and not any(max(data) for data in dark), len(dark)
+    white["enabled"] = True
+    eng.net.send = real_send
+
+    # settings: a damaged file falls back to the copy of the last good one; a file that isn't ours is refused
+    path = os.path.join(d, "cfg.json")
+    save_config(cfg, path)
+    assert load_config(path)["zones"][0]["id"] == z0["id"]
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\x00" * 50)
+    assert load_config(path)["zones"][0]["id"] == z0["id"] and os.path.exists(path + ".damaged")
+    for text in ("[1]", '{"hello": 1}', '{"zones": 5}', '{"zones": [{"cols": null}]}'):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        try:
+            read_config(path)
+        except BAD_CONFIG:
+            continue
+        raise AssertionError(f"accepted {text}")
 
     # dimmers and the per-zone test
     cfg["master_level"] = 0.5

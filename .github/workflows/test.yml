@@ -1,0 +1,24 @@
+name: Self-test
+
+# Every pull request runs the app's own self-test. It builds and publishes nothing: only a push to main does
+# (build-exe.yml), and that reaches the lighting PC.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  self-test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt
+      - run: python xi_pattern_master.py --selftest

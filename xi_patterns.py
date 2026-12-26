@@ -40,7 +40,9 @@ class Pattern:
     grid = False  # True: render(rows, cols); False: render(H, W)
 
     def __init__(self):
-        self.t = 0.0
+        # float64 on purpose: with a plain Python float numpy does the maths in 32 bits, and after a pattern has run
+        # for a day or more the clock is too big for that: motion freezes for a frame, then jumps two (Dec 26).
+        self.t = np.float64(0.0)
         self.rng = np.random.default_rng(11)
 
     def step(self, dt, speed):
