@@ -78,6 +78,9 @@ class Link:
         self.update_request = ""   # latest Check for update id from XI Booking
         self.update_message = ""   # what the updater last said (shown on Lighting → Setup)
         self.update_at = ""
+        self.scan_request = ""     # latest Find boxes id from XI Booking (Lighting → Lights)
+        self._scan_started = ""
+        self.scan_result = None    # what the last search found, sent with every status report
         self.app_version = app_version
         self.now = now
         self.mode = "remote"           # or "local"
@@ -296,6 +299,7 @@ class Link:
             changed |= self._handle(kind, res, err)
             if kind == "sync" and self._next_sync == 0:
                 self._start_sync(from_push=True)
+        self._run_scan()
         t = self.now()
         if not self._busy:
             if self.state == "pairing" and self._pair_key and t >= self._pair_next:
@@ -306,6 +310,7 @@ class Link:
                     self._send("local", "POST", DEVICE_PATH, {"localChange": self._local_pending["change"]}, self.cfg["booking_token"])
                 elif t >= self._next_status and (self._status_dirty or t - self._last_status_at() >= STATUS_EVERY):
                     self._next_status = t + 2
+                    self._status_dirty = False  # anything that changes from here on goes in the next report
                     self._send("status", "POST", DEVICE_PATH, {"status": self.status()}, self.cfg["booking_token"])
                 else:
                     due = [n for n in self._want if self._retry_at.get(n, 0) <= t]
@@ -316,6 +321,17 @@ class Link:
             self._start_sync()
         changed |= self.fire_due_cues(t)
         return changed
+
+    def _run_scan(self):
+        """Find boxes: once per request, in local mode too (it only asks who's there, the lights don't change)."""
+        if self.scan_request and self.scan_request != self._scan_started:
+            self._scan_started = self.scan_request
+            self.engine.nodes.start_scan(self.scan_request, self.engine.zone_ips())
+        done = self.engine.nodes.scan_tick()
+        if done:
+            self.scan_result = {**done, "at": _iso_now()}
+            self._status_dirty = True
+            self._next_status = 0  # someone is waiting for the answer
 
     def _last_status_at(self):
         return getattr(self, "_status_at", 0.0)
@@ -346,6 +362,8 @@ class Link:
             self._next_sync = t + RETRY_AFTER_ERROR
             self._pair_next = t + RETRY_AFTER_ERROR
             self._next_status = t + RETRY_AFTER_ERROR
+            if kind == "status":
+                self._status_dirty = True
             return True
         if res and res.get("unpaired"):
             self.message = "XI Booking no longer knows this PC. Connect it again from Settings."
@@ -382,7 +400,6 @@ class Link:
         self.last_ok = t
         if kind == "status":
             self._status_at = t
-            self._status_dirty = False
             if self.cfg["booking_token"]:
                 self.cfg["scenes_sent"] = True
             return False
@@ -394,6 +411,8 @@ class Link:
                 uc = res.get("updateCheck")
                 # Check for update (Lighting → Setup): honoured in local mode too; the app runs it (App.link_tick)
                 self.update_request = str(uc.get("id", ""))[:60] if isinstance(uc, dict) else ""
+                fb = res.get("findBoxes")
+                self.scan_request = str(fb.get("id", ""))[:60] if isinstance(fb, dict) else ""
                 self.version = str(res.get("version", ""))
                 self.payload = res
                 self.cfg["link_cache"] = res
@@ -699,6 +718,8 @@ class Link:
             "localUrl": self.local_url,
             "applied": {"version": self.applied_version},
         }
+        if self.scan_result:
+            out["scan"] = self.scan_result
         if not cfg["scenes_sent"]:
             out["localScenes"] = [{"id": s["id"], "name": s["name"], "fadeSeconds": s["fade"], "renterOk": s["renter_ok"],
                                    "looks": s["looks"]} for s in cfg["scenes"]]
@@ -865,6 +886,20 @@ def link_selftest():
     assert up["checkId"] == "req-1" and up["message"].startswith("Up to date"), up
     link._handle("sync", {"changed": True, "version": "u2"}, None)
     assert link.update_request == ""
+
+    # Find boxes: one search per request, in any mode, and the answer goes out with the next status report
+    assert "scan" not in link.status()
+    asked, answer = [], {"id": "f1", "error": "", "onNetwork": True, "boxes": [{"ip": "2.0.0.108"}]}
+    real = eng.nodes
+    eng.nodes = type("Nodes", (), {"start_scan": lambda _, i, ips: asked.append(i), "status": lambda _, ip: "unknown",
+                                   "box_report": lambda _, ip: {}, "scan_tick": lambda _: answer if asked else None})()
+    link._handle("sync", {"changed": True, "version": "u3", "findBoxes": {"id": "f1"}}, None)
+    link._status_dirty = False
+    link._run_scan()
+    link._run_scan()
+    assert asked == ["f1"] and link._status_dirty and link._next_status == 0, asked
+    assert link.status()["scan"]["boxes"] == [{"ip": "2.0.0.108"}] and link.status()["scan"]["at"]
+    eng.nodes = real
 
     # ---- Dec 18: instant updates, "applied", Snap, and the local backup page ----
     link3 = Link(cfg, eng, now=lambda: clock[0])
