@@ -21,6 +21,7 @@ NEUTRAL_PITCH = 0x100000
 NO_BEAT_SECONDS = 4.0      # no beat this long: lights hold at Highest
 SWITCH_DECK_SECONDS = 2.0  # the followed deck silent this long: follow whichever plays next
 MOTION_REF_BPM = 120.0     # patterns locked to the beat move at their normal speed at this tempo
+FLASHING_DEPTH = 70        # a pulse on every beat deeper than this counts as flashing
 PULSE_FADE = 0.7           # the fade from Highest to Lowest takes this much of the beat (or bar)
 DEFAULT_BEAT = {"on": False, "low": 30, "high": 100, "bar": False, "areas": []}
 
@@ -41,6 +42,11 @@ def normalize_beat(b):
         if a and a not in areas:
             areas.append(a)
     return {"on": b.get("on") is True, "low": low, "high": high, "bar": b.get("bar") is True, "areas": areas[:30]}
+
+
+def is_flashing(b):
+    """A deep pulse on every beat (same rule as XI Booking's isFlashingBeat)."""
+    return bool(b) and b["on"] and not b["bar"] and b["high"] - b["low"] > FLASHING_DEPTH
 
 
 def parse_beat_packet(data):
@@ -101,23 +107,42 @@ class BeatTracker:
 
     def phase(self, bar=False, now=None):
         """0 on the beat (or the bar's first beat) to 1 at the next; None when no beat has come for a while."""
-        now = (self.clock() if now is None else now) - self.nudge
-        if not self.heard(now + self.nudge) or self.bpm <= 0:
+        place = self._place(now)
+        if place is None:
+            return None
+        k, frac = place
+        if bar:
+            pos = self.beat_in_bar - 1 + k + frac
+            if k:
+                pos %= 4
+            return min(1.0, pos / 4.0)
+        return frac
+
+    def _place(self, now=None):
+        """(beats from the last one heard, how far through that beat 0-1), with the nudge applied; None when no beat
+        has come for a while. Nudged later, the lights are still finishing the beat before (-1) when a new one is
+        heard; nudged earlier, they start the next one (+1) just before it arrives."""
+        now = self.clock() if now is None else now
+        if not self.heard(now) or self.bpm <= 0:
             return None
         interval = 60.0 / self.bpm
-        since = max(0.0, now - self.last_beat) / interval
-        if bar:
-            return min(1.0, ((self.beat_in_bar - 1) + since) / 4.0)
-        return min(1.0, since)
+        since = (now - self.nudge - self.last_beat) / interval
+        if since < 0:
+            return (-1, max(0.0, 1.0 + since)) if self.count > 1 else (0, 0.0)
+        lead = max(0.0, -self.nudge) / interval
+        if lead and 1.0 <= since <= 1.0 + lead:
+            return 1, min(1.0, since - 1.0)
+        return 0, min(1.0, since)
 
     def beats(self, now=None):
         """A beat clock for pattern motion: whole beats heard plus an eased push through the
         current one (fast right after the beat, settling before the next), so motion surges
         on every beat. None when no beat has come for a while."""
-        ph = self.phase(False, now)
-        if ph is None:
+        place = self._place(now)
+        if place is None:
             return None
-        return (self.count - 1) + (1 - (1 - ph) ** 3)
+        k, ph = place
+        return (self.count - 1 + k) + (1 - (1 - ph) ** 3)
 
     def status(self, now=None):
         heard = self.heard(now)
@@ -193,6 +218,22 @@ def beat_selftest():
     assert tr.feed(beat_packet(device=3, bpm=124, beat=3)) and tr.deck == 3
     t[0] += 5.0
     assert tr.phase() is None and tr.status() == {"heard": False, "bpm": 0, "deck": 0}
+    # Nudge moves the flash itself, not only the fade after it (120 BPM: a beat every 0.5 s)
+    for nudge in (0.1, -0.1):
+        t[0] = 200.0
+        tr = BeatTracker(clock=lambda: t[0])
+        tr.nudge = nudge
+        flashes, clock_was = [], None
+        for ms in range(0, 3000, 10):
+            t[0] = 200.0 + ms / 1000.0
+            if ms % 500 == 0:
+                tr.feed(beat_packet(device=1, bpm=120))
+            if ms > 600 and tr.phase() < 0.01:
+                flashes.append(ms % 500)
+            now_at = tr.beats()
+            assert ms <= 600 or now_at >= clock_was - 1e-6, "the beat clock never runs backwards"
+            clock_was = now_at
+        assert flashes and all(f == (100 if nudge > 0 else 400) for f in flashes), (nudge, flashes)
     s = normalize_beat({"on": True, "low": 90, "high": 20})
     assert (s["low"], s["high"]) == (20, 90)
     assert abs(beat_level({"low": 30, "high": 100}, 0) - 1.0) < 1e-9

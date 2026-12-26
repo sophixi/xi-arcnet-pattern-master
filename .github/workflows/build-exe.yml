@@ -8,20 +8,24 @@ on:
 permissions:
   contents: write
 
+# two pushes close together: publish them one after the other, never at the same time
+concurrency:
+  group: build-exe
+
 jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt pyinstaller
+          python -m pip install -r requirements.txt pyinstaller==6.22.3
 
       - name: Stamp version
         shell: pwsh
@@ -52,7 +56,7 @@ jobs:
           Copy-Item README.md "$out\README.md"
           Compress-Archive -Path "$out\*" -DestinationPath "XI-Pattern-Master-Windows.zip" -Force
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: XI-Pattern-Master-Windows
           path: XI-Pattern-Master-Windows.zip

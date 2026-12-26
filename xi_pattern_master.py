@@ -32,6 +32,7 @@ HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", 
 CONFIG_PATH = os.path.join(HERE, "xi_config.json")
 PREVIEW_W = 840
 PREVIEW_FPS = 20
+MAX_INSTALL_TRIES = 3      # a day
 
 
 def high_res_timer():
@@ -93,6 +94,7 @@ class App:
         self._link_ui_at = 0.0
         self.sel = 0 if self.cfg["zones"] else -1
         self._loading_form = False
+        self._form_zone = ""      # id of the zone the Zones form shows
         self._save_pending = None
         self._drag = None
         self._preview_size = (PREVIEW_W, 1)
@@ -117,7 +119,8 @@ class App:
         self._upd_q = queue.Queue()
         self._upd_busy = False
         self._upd_retry_at = 0.0
-        root.after(5000, self.update_tick)
+        self._upd_tries = 0        # installs that failed today
+        self._upd_after = root.after(5000, self.update_tick)
         root.after(250, self.link_tick)
         root.bind_all("<KeyPress>", self.on_key)
         root.protocol("WM_DELETE_WINDOW", self.quit)
@@ -146,7 +149,7 @@ class App:
         self.zone_label = tk.Label(left, bg="#000")
         self.zone_label.pack(anchor="w")
         self.status = tk.Label(left, text="", fg="#ccc", bg="#111", anchor="w", justify="left",
-                               font=("Consolas", 10))
+                               font=("Consolas", 10), wraplength=PREVIEW_W)  # a long line must not widen the window
         self.status.pack(fill="x", side="bottom", pady=(6, 0))
 
         nb = ttk.Notebook(right)
@@ -479,8 +482,10 @@ class App:
         brow2.pack(fill="x")
         ttk.Label(brow2, text="Nudge (ms, + = later)").pack(side="left")
         self.v_nudge = tk.IntVar(value=self.cfg["beat_nudge_ms"])
-        ttk.Spinbox(brow2, from_=-300, to=300, increment=10, width=6, textvariable=self.v_nudge,
-                    command=lambda: self.set_global("beat_nudge_ms", int(self.v_nudge.get()))).pack(side="left", padx=4)
+        sp = ttk.Spinbox(brow2, from_=-300, to=300, increment=10, width=6, textvariable=self.v_nudge, command=self.set_nudge)
+        sp.pack(side="left", padx=4)
+        for ev in ("<Return>", "<FocusOut>"):  # typed instead of clicked
+            sp.bind(ev, lambda e: self.set_nudge())
         self.v_beat_motion = tk.BooleanVar(value=self.cfg.get("beat_motion", True))
         ttk.Checkbutton(bt, text="Patterns move with the beat when Beat sync is on", variable=self.v_beat_motion,
                         command=lambda: self.set_global("beat_motion", bool(self.v_beat_motion.get()))).pack(anchor="w", pady=(4, 0))
@@ -513,6 +518,15 @@ class App:
     def set_global(self, key, value):
         self.cfg[key] = value
         self.schedule_save()
+
+    def set_nudge(self):
+        try:
+            v = int(core.clamp(int(self.v_nudge.get()), -300, 300))
+        except (tk.TclError, ValueError):
+            v = self.cfg["beat_nudge_ms"]
+        self.v_nudge.set(v)
+        if v != self.cfg["beat_nudge_ms"]:
+            self.set_global("beat_nudge_ms", v)
 
     def schedule_save(self):
         if self._save_pending:
@@ -593,7 +607,11 @@ class App:
         p = filedialog.askopenfilename(filetypes=[("JSON", "*.json")])
         if not p:
             return
-        new = core.load_config(p)
+        try:  # a wrong or damaged file must not replace the settings with defaults
+            new = core.read_config(p)
+        except (OSError, *core.BAD_CONFIG) as e:
+            messagebox.showerror(APP, f"That file can't be used, so nothing was changed.\n\n{e}")
+            return
         self.cfg.clear()
         self.cfg.update(new)
         for k in self.sv:
@@ -863,9 +881,13 @@ class App:
     def on_link_change(self):
         """XI Booking changed scenes, looks or dimmers: bring the screens up to date."""
         self.v_master.set(self.cfg["master_level"])
-        if self.sel >= len(self.cfg["zones"]):
-            self.sel = len(self.cfg["zones"]) - 1
+        # Lights added or removed there move the zones along: stay on the same zone, not the same line
+        ids = [z["id"] for z in self.cfg["zones"]]
+        gone = self._form_zone not in ids
+        self.sel = min(max(self.sel, 0), len(ids) - 1) if gone else ids.index(self._form_zone)
         self.refresh_zone_list()
+        if gone:
+            self.load_zone_form()
         self._area_keys = None
         self.refresh_areas()
         self.refresh_scenes()
@@ -945,6 +967,7 @@ class App:
 
     def load_zone_form(self):
         self._loading_form = True
+        self._form_zone = self.cfg["zones"][self.sel]["id"] if 0 <= self.sel < len(self.cfg["zones"]) else ""
         try:
             if not (0 <= self.sel < len(self.cfg["zones"])):
                 for v, kind in self.zv.values():
@@ -1004,6 +1027,7 @@ class App:
 
     def _select_new(self, i):
         self.sel = i
+        self.engine.test_zone = None  # the test follows a line in the list, and the lines just moved
         self.refresh_zone_list()
         self.load_zone_form()
         self.refresh_areas()
@@ -1016,7 +1040,8 @@ class App:
     def zone_dup(self):
         if 0 <= self.sel < len(self.cfg["zones"]):
             src = self.cfg["zones"][self.sel]
-            z = dict(src, name=src["name"] + " copy", enabled=False, region=list(src["region"]), id=core.new_id())
+            # the copy is this PC's own zone, also when the original came from XI Booking (which would remove it again)
+            z = dict(src, name=src["name"] + " copy", enabled=False, region=list(src["region"]), id=core.new_id(), source="")
             self.cfg["zones"].insert(self.sel + 1, z)
             self._select_new(self.sel + 1)
 
@@ -1024,7 +1049,7 @@ class App:
         if 0 <= self.sel < len(self.cfg["zones"]):
             if not messagebox.askyesno(APP, f"Delete zone '{self.cfg['zones'][self.sel]['name']}'?"):
                 return
-            self.cfg["zones"].pop(self.sel)
+            self.engine.forget_zone(self.cfg["zones"].pop(self.sel)["id"])
             self._select_new(min(self.sel, len(self.cfg["zones"]) - 1))
 
     def zone_move(self, d):
@@ -1068,9 +1093,12 @@ class App:
             self.set_region((x0, y0, x1 - x0, y1 - y0))
 
     def on_key(self, e):
-        if isinstance(e.widget, (tk.Entry, ttk.Entry, ttk.Combobox, tk.Listbox)):
+        # an open drop-down arrives as a plain name (str), not a widget
+        if isinstance(e.widget, (str, tk.Entry, ttk.Entry, ttk.Combobox, tk.Listbox)):
             return
         k = e.keysym.lower()
+        if k == "space" and isinstance(e.widget, (ttk.Button, ttk.Checkbutton)):
+            return  # space already presses the button that was clicked last
         if k == "space":
             self.toggle_pause()
         elif k == "n":
@@ -1211,17 +1239,22 @@ class App:
             pass
         now = datetime.datetime.now()
         due = (self.cfg["auto_update"] and not self._upd_busy and now.hour >= self.cfg["update_hour"]
-               and self.cfg["last_update_check"] != now.date().isoformat() and time.time() >= self._upd_retry_at)
+               and self.cfg["last_update_check"] != now.date().isoformat() and time.monotonic() >= self._upd_retry_at)
         if due:
             self.start_update_check(manual=False)
-        self.root.after(30000 if not self._upd_busy else 500, self.update_tick)
+        self.next_update_tick(30000 if not self._upd_busy else 500)
+
+    def next_update_tick(self, ms):
+        """One timer only: each check used to leave an extra one running for good."""
+        self.root.after_cancel(self._upd_after)
+        self._upd_after = self.root.after(ms, self.update_tick)
 
     def start_update_check(self, manual):
         if self._upd_busy:
             return
         self._upd_busy = True
         self.set_update_status("Checking for updates…")
-        self.root.after(500, self.update_tick)
+        self.next_update_tick(500)
 
         def work():
             try:
@@ -1231,18 +1264,28 @@ class App:
                 self._upd_q.put(("error", f"Update check failed: {e}", manual))
         threading.Thread(target=work, daemon=True).start()
 
+    def update_checked_today(self):
+        self._upd_tries = 0
+        self.cfg["last_update_check"] = datetime.date.today().isoformat()
+        self.schedule_save()
+
     def handle_update_msg(self, kind, payload, manual):
-        today = datetime.date.today().isoformat()
-        if kind == "error":
+        if kind in ("error", "not installed"):
             self._upd_busy = False
-            self._upd_retry_at = time.time() + 1800
-            self.set_update_status(payload + "  (will retry in 30 min)" if not manual else payload)
+            self._upd_retry_at = time.monotonic() + 1800
+            again = "  (will retry in 30 min)"
+            if kind == "not installed":  # a bad build or a poor connection: a few tries, not all day and night
+                self._upd_tries += 1
+                if self._upd_tries >= MAX_INSTALL_TRIES:
+                    self.update_checked_today()
+                    again = "  (will try again tomorrow)"
+            self.set_update_status(payload + again if not manual else payload)
             return
         if kind == "checked":
             info = payload
-            self.cfg["last_update_check"] = today
-            self.schedule_save()
             stamp = datetime.datetime.now().strftime("%H:%M")
+            if not (xi_update.is_newer(info) and xi_update.can_self_update()):
+                self.update_checked_today()
             if not xi_update.is_newer(info):
                 self._upd_busy = False
                 self.set_update_status(f"Up to date (checked {stamp}).")
@@ -1256,6 +1299,7 @@ class App:
                     APP, f"Version {info['sha'][:7]} is available.\n\nDownload, test and install it now? "
                          "The app will restart and resume what's playing."):
                 self._upd_busy = False
+                self.update_checked_today()
                 self.set_update_status(f"Update {info['sha'][:7]} available (not installed).")
                 return
             self.set_update_status(f"Downloading and testing {info['sha'][:7]}…")
@@ -1264,10 +1308,11 @@ class App:
                 try:
                     self._upd_q.put(("verified", xi_update.download_and_verify(info), manual))
                 except Exception as e:
-                    self._upd_q.put(("error", f"Update not installed: {e}", manual))
+                    self._upd_q.put(("not installed", f"Update not installed: {e}", manual))
             threading.Thread(target=work, daemon=True).start()
             return
         if kind == "verified":
+            self.update_checked_today()
             self.set_update_status("Installing update and restarting…")
             try:
                 xi_update.install_and_restart(payload)
@@ -1342,6 +1387,7 @@ def selftest():
     assert _os.path.exists(certifi.where()), "certifi bundle missing"
     assert xi_update.https_context().cert_store_stats()["x509_ca"] > 100, "too few certificates loaded"
     assert xi_update.version_text()
+    xi_update.update_selftest()  # a cut-short or changed download is never installed
     print("selftest ok")
 
 

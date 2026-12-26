@@ -132,8 +132,9 @@ Saving is debounced (600ms) and atomic (write to `.tmp`, then `os.replace`).
    - and replaces the GitHub release tagged **`latest`** (`target_commitish` = the SHA).
 2. **The updater** (`xi_update.py` plus `App.update_tick`) checks every 30 seconds whether a daily check is due: `auto_update` is on, the local hour is ≥ `update_hour` (default **8**), and `last_update_check` isn't today. That catches up if the PC was off at 8am. A failed check (e.g. the PC is offline) retries every 30 minutes.
    - The check calls the public GitHub API with no login (`/releases/tags/latest`) and compares `target_commitish` with `BUILD_SHA`.
-   - If they differ, it downloads the zip in a background thread, extracts the exe and **runs `--selftest` on the new exe**. If that fails, nothing is installed.
+   - If they differ, it downloads the zip in a background thread, checks its size and SHA-256 against the ones GitHub lists for the release (`check_download`, Dec 26), extracts the exe and **runs `--selftest` on the new exe**. If that fails, nothing is installed.
    - If it passes, `install_and_restart()` writes `apply_update.bat` and quits the app (which blacks out and saves config). The script waits for both PIDs, because the one-file exe runs as a bootloader parent plus a child. It then copies the current exe to `XI Pattern Master.previous.exe`, copies the new one over it (retrying up to 30 times while the file is locked, then rolling back) and relaunches.
+   - The script runs with `restart_env()`: without it the relaunched exe inherits PyInstaller's `_PYI_*` variables, looks for the old copy's deleted temporary folder and stops with "Failed to load Python DLL" (reproduced Dec 25 with a small one-file build, after the venue PC went quiet on an update). The copy that is installed does the relaunch, so a fix here only helps from the update after it.
    - Manual **Check for updates now** asks before installing. The scheduled check installs on its own.
    - **Check for update from XI Booking** (Dec 15): Lighting → Setup's button stores `lighting_state.update_check` {id, at}. The sync carries it as `updateCheck` for 24 h, and `xi_link` reads it in any mode (`Link.update_request`). `App.link_tick` runs `remote_update_check(id)` once per id: it saves `update_check_done` first, then runs the same unattended check as 8 AM. The status report sends `update: {checkId, message, at}`, so Setup shows "waiting for the PC", then whatever the updater said. All updater text goes through `App.set_update_status`.
    - Running from source (`BUILD_SHA == "dev"`) only reports that an update exists.
@@ -147,9 +148,22 @@ Saving is debounced (600ms) and atomic (write to `.tmp`, then `os.replace`).
 - Commit as `sophixi <sophi@outland.club>`.
 - Don't run Resolume Arena and this app against the same node at the same time. Both send to 2.0.0.200.
 
+## Reliability rules (Dec 26 bug hunt)
+
+- **Pattern clocks are `np.float64`** (`Pattern.t`). With a plain Python float numpy 2 works in 32 bits, and a pattern that had run for days stuttered: at three days Ripples, Tunnel and Row Wave froze on a third of the frames, then jumped two. A restart hid it, so testing from zero never showed it. Test long runs by stepping a pattern to 3 days first. Needs numpy 2 or newer.
+- **Universes let go dark.** Boxes hold the last frame. When no zone uses a universe any more (removed, switched off, moved), `Engine.tick` sends it zeros `RELEASE_FRAMES` (3) times, then stops. A universe that got shorter keeps its old length.
+- **Look changes keep moving** (`set_look`): the same pattern or words with other settings carry on where they were; the same video or picture keeps its one source and only its brightness fades. A missing media file is tried again every 3 s, not on every frame.
+- **Reports to XI Booking** (`Link._reports`): a cue that fired and every tap on the local page wait in order until XI Booking has recorded them, and nothing it sends is applied until then. A cue that couldn't be reported at once goes as a `localChange` (scene) with its real time. Before this, a cue that fired while the internet was out was undone when it came back.
+- **Cue time** (`cue_now`): XI Booking's clock (the Date of its answers) when this PC's is more than 5 s off; the status line says how far off. Waiting and retrying use `mono()`, never the wall clock.
+- **Settings file:** each good start copies it to `xi_config.json.backup`; a damaged one is kept as `.damaged` and the backup is used. Importing a file that isn't ours changes nothing.
+- **Nudge** moves the flash itself (`BeatTracker._place`), later or earlier.
+- **Updates:** a failed download or self-test is tried 3 times that day, 30 minutes apart, then the next day.
+- **Versions are pinned** in requirements.txt and the workflow. Pull requests run the self-test on Linux and Windows (`test.yml`); only a push to main builds and publishes.
+
 ## Troubleshooting flicker (Dec 15)
 
 Reported: "lights are flickering and not smooth anymore". Findings:
+- **Dec 26: a second cause was found, in the patterns after all**: they stuttered once the app had run for days (see Reliability rules). The check below started every pattern from zero, so it missed it.
 - **The engine output and frame timing are the same as the smooth Dec 2 build.** I replayed all smooth patterns at a fixed 60fps and compared every DMX value frame by frame. Both builds gave identical values, with no up-down flicker events and a steady frame interval (sd about 0.5ms). Don't "fix" the pattern maths.
 - **Most likely cause: two Art-Net senders** to 2.0.0.200, either Resolume or a second copy of this app. The node mixes them (HTP, or the latest packet wins), and the output flips between two pictures.
   - The app now has a **single-instance guard** (`single_instance()`: a Windows named mutex `Local\XIPatternMaster`, or a localhost port 47391 elsewhere). It's released when the process exits, so the updater's relaunch still works.

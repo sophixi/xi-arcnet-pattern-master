@@ -150,6 +150,7 @@ def _cookie_token(header):
 def _handler(server):
     class Handler(BaseHTTPRequestHandler):
         server_version = "XI"
+        timeout = 15  # a phone that stops half-way through a request doesn't hold its connection open
         sys_version = ""
 
         def log_message(self, *args):  # no console noise
@@ -169,8 +170,11 @@ def _handler(server):
             self.wfile.write(data)
 
         def _body(self):
-            n = int(self.headers.get("Content-Length") or 0)
-            if n > 4096:
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return None
+            if not 0 <= n <= 4096:
                 return None
             try:
                 v = json.loads(self.rfile.read(n) or b"{}")
@@ -349,6 +353,12 @@ def local_selftest():
     assert st == 200 and "<title>Lights (local)</title>" in page
     assert call("GET", "/state")[0] == 401
     assert call("POST", "/tap", {"kind": "back"})[0] == 401
+    # a request with a nonsense length is refused straight away
+    for bad in ("-1", "abc"):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        c.request("POST", "/login", None, {"X-XI": "1", "Content-Type": "application/json", "Content-Length": bad})
+        assert c.getresponse().status == 400, bad
+        c.close()
     # a form from another site can't post (no X-XI header)
     assert call("POST", "/login", {"pin": "4321"}, xi=False)[0] == 403
     # wrong PINs are refused, then it locks; even the right PIN waits

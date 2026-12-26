@@ -12,6 +12,7 @@ exe as "<name>.previous.exe", copies the new one over it and relaunches.
 Everything here is blocking; the app calls it from a background thread.
 Running from source (not frozen) can check but never installs.
 """
+import hashlib
 import json
 import os
 import ssl
@@ -78,11 +79,44 @@ def check(timeout=15):
     if not asset:
         raise RuntimeError("latest release has no Windows build yet")
     return {"sha": data.get("target_commitish", ""), "url": asset["browser_download_url"],
-            "size": asset.get("size", 0), "published": data.get("published_at", "")}
+            "size": asset.get("size", 0), "digest": asset.get("digest") or "", "published": data.get("published_at", "")}
 
 
 def is_newer(info):
     return bool(info.get("sha")) and info["sha"] != BUILD_SHA
+
+
+def check_download(path, info):
+    """The zip must be the file GitHub lists on the release: same size and same SHA-256. Raises when it isn't."""
+    if info.get("size") and os.path.getsize(path) != info["size"]:
+        raise RuntimeError("the download was cut short; not installed")
+    kind, _, want = str(info.get("digest") or "").partition(":")
+    if kind != "sha256" or not want:
+        return  # GitHub gave no checksum: the size check and the self-test still apply
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    if h.hexdigest() != want.lower():
+        raise RuntimeError("the download doesn't match GitHub's checksum; not installed")
+
+
+def update_selftest():
+    """The download check: the right file passes; a cut-short or changed one is refused. Run by --selftest in CI."""
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "x.zip")
+        with open(p, "wb") as f:
+            f.write(b"abc")
+        good = "sha256:" + hashlib.sha256(b"abc").hexdigest()
+        check_download(p, {"size": 3, "digest": good})
+        check_download(p, {"size": 3, "digest": ""})
+        for bad in ({"size": 4, "digest": good}, {"size": 3, "digest": "sha256:" + "0" * 64}):
+            try:
+                check_download(p, bad)
+            except RuntimeError:
+                continue
+            raise AssertionError("a wrong download was accepted")
+    print("update selftest ok")
 
 
 def download_and_verify(info, timeout=60):
@@ -96,6 +130,7 @@ def download_and_verify(info, timeout=60):
             if not chunk:
                 break
             f.write(chunk)
+    check_download(zpath, info)
     with zipfile.ZipFile(zpath) as z:
         member = next((n for n in z.namelist() if n.replace("\\", "/").endswith(EXE_NAME)), None)
         if not member:
@@ -106,6 +141,16 @@ def download_and_verify(info, timeout=60):
     if r.returncode != 0:
         raise RuntimeError(f"new version failed its self-test (exit {r.returncode}); not installed")
     return new_exe
+
+
+def restart_env(env=None):
+    """The environment for relaunching the exe. A one-file exe leaves variables naming its temporary
+    folder; a relaunched copy that inherits them looks for that folder, which is gone once the old copy
+    has closed, and stops with "Failed to load Python DLL"."""
+    env = {k: v for k, v in (os.environ if env is None else env).items()
+           if not k.upper().startswith(("_PYI_", "_MEIPASS"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
 
 
 def install_and_restart(new_exe, cur=None, pids=None, relaunch=True):
@@ -141,7 +186,7 @@ goto copy
     for flags in (base | CREATE_BREAKAWAY_FROM_JOB, base):
         try:
             subprocess.Popen(["cmd", "/c", bat], creationflags=flags, close_fds=True,
-                             cwd=os.path.dirname(cur))
+                             cwd=os.path.dirname(cur), env=restart_env())
             return
         except OSError:
             continue
