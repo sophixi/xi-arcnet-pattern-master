@@ -1342,6 +1342,7 @@ def selftest():
     assert _os.path.exists(certifi.where()), "certifi bundle missing"
     assert xi_update.https_context().cert_store_stats()["x509_ca"] > 100, "too few certificates loaded"
     assert xi_update.version_text()
+    xi_update.update_selftest()  # a cut-short or changed download is never installed
     print("selftest ok")
 
 
