@@ -17,13 +17,14 @@ import (
 )
 
 const (
-	port         = 50001
-	noBeatAfter  = 4.0   // seconds without a beat: lights hold at Highest
-	switchAfter  = 2.0   // the followed deck silent this long: follow whichever plays next
-	MotionBPM    = 120.0 // patterns locked to the beat move at their normal speed at this tempo
-	pulseFade    = 0.7   // the fade from Highest to Lowest takes this much of the beat (or bar)
-	neutralPitch = 0x100000
-	retryAfter   = 10 * time.Second
+	port          = 50001
+	noBeatAfter   = 4.0   // seconds without a beat: lights hold at Highest
+	switchAfter   = 2.0   // the followed deck silent this long: follow whichever plays next
+	MotionBPM     = 120.0 // patterns locked to the beat move at their normal speed at this tempo
+	pulseFade     = 0.7   // the fade from Highest to Lowest takes this much of the beat (or bar)
+	neutralPitch  = 0x100000
+	flashingDepth = 70 // a pulse on every beat deeper than this counts as flashing
+	retryAfter    = 10 * time.Second
 )
 
 // Settings is Beat sync: brightness goes from High on the beat down to Low, in percent, once a beat or once a bar.
@@ -72,6 +73,9 @@ func Parse(f map[string]any) Settings {
 func (s *Settings) In(area string) bool {
 	return s.On && (len(s.Areas) == 0 || slices.Contains(s.Areas, area))
 }
+
+// Flashes is a deep pulse on every beat (the same rule as XI Booking's isFlashingBeat).
+func (s *Settings) Flashes() bool { return s != nil && s.On && !s.Bar && s.High-s.Low > flashingDepth }
 
 // Level is the brightness 0-1 at a moment of the beat: Highest on it, then an eased fade to Lowest. ok false = no beat.
 func (s *Settings) Level(phase float64, ok bool) float64 {
@@ -181,6 +185,16 @@ func (t *Tracker) Beats() (float64, bool) {
 	k, frac, ok := t.place()
 	rest := 1 - frac
 	return float64(t.count-1) + k + 1 - rest*rest*rest, ok
+}
+
+// Heard says whether a deck is playing, its tempo and which one it is.
+func (t *Tracker) Heard() (heard bool, bpm float64, deck int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.count == 0 || t.Clock()-t.at >= noBeatAfter {
+		return false, 0, 0
+	}
+	return true, math.Round(t.last.bpm*10) / 10, t.last.device
 }
 
 // Problem says why the DJ booth can't be heard, "" when it can.

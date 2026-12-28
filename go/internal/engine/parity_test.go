@@ -174,7 +174,7 @@ func do(t testing.TB, e *Engine, s step) {
 	case "play":
 		entry := s.Entry
 		if filepath.IsAbs(entry) {
-			entry = filepath.Join(e.mediaDir(), filepath.Base(entry))
+			entry = filepath.Join(e.MediaDir(), filepath.Base(entry))
 		}
 		if err := e.Play(entry); err != nil {
 			t.Fatal(err)

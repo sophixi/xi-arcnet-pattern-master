@@ -1,12 +1,16 @@
 name: Go engine
 
-# The Go version (go/) isn't on the lighting PC yet: this only checks it. It publishes nothing.
+# Checks the Go version (go/). It publishes nothing: go-release.yml does.
 on:
   pull_request:
     paths: ["go/**", ".github/workflows/go.yml"]
 
 permissions:
   contents: read
+
+concurrency:
+  group: go-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   check:
@@ -23,6 +27,24 @@ jobs:
           cache-dependency-path: go/go.sum
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
+      - run: GOOS=windows go vet ./...
       - run: go test ./...
-      - name: Build for the lighting PC
-        run: GOOS=windows go build -o /dev/null ./cmd/xi-lighting
+
+  # The parts only Windows has: the service, the installer, sharing the Art-Net port.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: go
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - run: go test ./internal/app ./internal/beat ./internal/boxes ./internal/config ./internal/keeper ./internal/link ./internal/page ./internal/update
+      - run: go build -ldflags "-X main.version=1111111" -o xi-lighting.exe ./cmd/xi-lighting
+      - name: Install it, break it, take it off
+        shell: pwsh
+        run: ./testdata/windows.ps1

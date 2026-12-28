@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lights (local)</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;background:#0c0a09;color:#fafaf9}
+main{max-width:900px;margin:0 auto;padding:16px}
+h1{font-size:22px;margin:0 0 4px}p{color:#a8a29e;font-size:14px;margin:4px 0 12px}
+.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+@media(min-width:640px){.grid{grid-template-columns:repeat(4,1fr)}}
+.colours{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:14px}
+@media(min-width:640px){.colours{grid-template-columns:repeat(8,1fr)}}
+button{font:inherit;border-radius:12px;border:2px solid #44403c;background:#1c1917;color:#fafaf9;min-height:56px;padding:8px;cursor:pointer}
+.scene{min-height:88px;text-align:left;display:flex;flex-direction:column;justify-content:space-between}
+.scene .sw{height:10px;border-radius:9px;width:100%}.scene b{font-size:16px}
+.on{border-color:#a78bfa;box-shadow:0 0 0 2px #a78bfa}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}
+input[type=password],input[type=number]{font:inherit;font-size:22px;letter-spacing:6px;padding:10px;border-radius:10px;border:2px solid #44403c;background:#1c1917;color:#fafaf9;width:160px}
+select{font:inherit;padding:8px;border-radius:8px;background:#1c1917;color:#fafaf9;border:2px solid #44403c}
+input[type=range]{width:220px}.danger{border-color:#dc2626;color:#fecaca}
+#msg{min-height:20px;color:#fca5a5}.ok{color:#86efac!important}
+</style></head><body><main>
+<h1>Lights</h1><p>The lighting PC's own page, for when the internet is down.</p>
+<div id="login" hidden><p>Type the local PIN.</p><div class="row"><input id="pin" type="password" inputmode="numeric" autocomplete="off" maxlength="6"><button id="go">Open</button></div></div>
+<div id="app" hidden>
+<div class="row" id="handed" hidden><p>A console is running the lights. Nothing here reaches them until you take them back.</p><button id="takeback" class="danger">Take the lights back</button></div>
+<div class="row" id="console" hidden><p id="who"></p><button id="unplugged">The console is unplugged</button></div>
+<div class="row"><label><input type="checkbox" id="snap"> Snap (0.3 s)</label>
+<span>Quick colours on <select id="target"></select></span></div>
+<div class="colours" id="colours"></div>
+<div class="grid" id="scenes"></div>
+<div class="row"><span>Master</span><input type="range" id="master" min="0" max="100"><span id="mv"></span>
+<button id="blackout" class="danger">Blackout</button></div>
+</div>
+<p id="msg" role="status"></p>
+</main><script>
+var $=function(id){return document.getElementById(id)},S=null;
+function msg(t,ok){$("msg").textContent=t||"";$("msg").className=ok?"ok":""}
+function post(path,body){return fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-XI":"1"},body:JSON.stringify(body),credentials:"same-origin"}).then(function(r){return r.json().then(function(j){if(r.status==401){show(false)}if(!r.ok)throw new Error(j.error||"Didn't work");return j})})}
+function show(signed){$("login").hidden=signed;$("app").hidden=!signed}
+function tap(body,label){msg("Sending…",true);post("/tap",body).then(function(){msg(label+" is on the lights.",true);setTimeout(load,400)}).catch(function(e){msg(e.message)})}
+function el(tag,cls,text){var e=document.createElement(tag);if(cls)e.className=cls;if(text)e.textContent=text;return e}
+function render(){
+ var sc=$("scenes");sc.innerHTML="";
+ S.scenes.forEach(function(s){var b=el("button","scene"+(s.id===S.current&&!S.quick?" on":""));var sw=el("span","sw");sw.style.background=s.swatch;b.appendChild(sw);b.appendChild(el("b","",s.name));
+  b.onclick=function(){if(s.strobe&&!confirm("This scene flashes. Play it anyway?"))return;tap({kind:"scene",sceneId:s.id,snap:$("snap").checked},s.name)};sc.appendChild(b)});
+ var co=$("colours");co.innerHTML="";
+ S.colours.forEach(function(c){var b=el("button",S.quick===c.name?"on":"",c.name);b.style.background=c.color;b.style.color=(c.name=="Blue"||c.name=="Purple")?"#fff":"#1c1917";b.onclick=function(){tap({kind:"colour",name:c.name,target:$("target").value},c.name)};co.appendChild(b)});
+ var back=el("button","","Back to scene");back.onclick=function(){tap({kind:"back"},"The scene")};co.appendChild(back);
+ var t=$("target");if(!t.options.length){S.targets.forEach(function(x){var o=el("option","",x==="*"?"Whole room":x);o.value=x;t.appendChild(o)});t.value=S.target}
+ $("master").value=S.master;$("mv").textContent=S.master+"%";
+ $("handed").hidden=!S.handedOver;
+ $("console").hidden=!S.console||S.handedOver;$("who").textContent=S.console+" has the stage. The stage lights come back here by themselves when it's gone.";
+ $("blackout").textContent=S.blackout?"End blackout":"Blackout";
+}
+function load(){fetch("/state",{credentials:"same-origin"}).then(function(r){if(r.status==401){show(false);return null}return r.json()}).then(function(j){if(!j)return;S=j;show(true);render()}).catch(function(){msg("Can't reach the lighting PC. Check you're on the staff Wi-Fi.")})}
+$("go").onclick=function(){post("/login",{pin:$("pin").value}).then(function(){$("pin").value="";msg("");load()}).catch(function(e){msg(e.message)})};
+$("pin").onkeydown=function(e){if(e.key==="Enter")$("go").click()};
+$("master").onchange=function(){tap({kind:"master",level:Number($("master").value)},"Master "+$("master").value+"%")};
+$("master").oninput=function(){$("mv").textContent=$("master").value+"%"};
+$("takeback").onclick=function(){if(confirm("Take the lights back? Stop the console first, or the two will fight."))tap({kind:"takeBack"},"The lights")};
+$("unplugged").onclick=function(){if(confirm("Is the console unplugged? If it isn't, the two will fight over the stage lights."))tap({kind:"takeBack"},"The stage")};
+$("blackout").onclick=function(){var on=!S.blackout;if(on&&!confirm("Black out every light in the room?"))return;tap({kind:"blackout",on:on},on?"Blackout":"The lights")};
+load();setInterval(function(){if(!$("app").hidden)load()},5000);
+</script></body></html>

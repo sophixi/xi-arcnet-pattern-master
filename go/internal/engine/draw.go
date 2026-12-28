@@ -68,7 +68,7 @@ func (e *Engine) Playlist() []string {
 	for _, k := range patterns.All {
 		out = append(out, patternPrefix+k.Name)
 	}
-	return append(out, scanMedia(e.mediaDir())...)
+	return append(out, ScanMedia(e.MediaDir())...)
 }
 
 // drawMain moves the main picture on, and draws it when a zone shows it.
@@ -203,7 +203,7 @@ func (f *frame) zone(z *config.Zone) {
 	aiming := f.Aim != nil && f.Aim.Zone == z.ID && f.Clock() < f.Aim.Until
 	grid := f.testGrid(z)
 	if grid == nil && aiming { // beams on, so people can see where they point
-		grid = img.New(z.Cols, 1, 3)
+		grid = img.New(z.Cols, z.Rows, 3)
 		fill(grid.Pix, 255)
 	} else if grid == nil {
 		grid = f.output(z, st)
@@ -562,7 +562,7 @@ func floorDiv(a, b int) int { return int(math.Floor(float64(a) / float64(b))) }
 // media is a picture or video from the media folder. A missing file is dark, and the show keeps running.
 func (f *frame) media(z *config.Zone, st *zoneState, look *config.Look, slot string, rows, cols int) *img.Image {
 	g := img.New(cols, rows, 3)
-	path := filepath.Join(f.mediaDir(), look.Media)
+	path := filepath.Join(f.MediaDir(), look.Media)
 	if until, bad := f.badMedia.Load(path); look.Media == "" || bad && time.Now().Before(until.(time.Time)) {
 		return g
 	}

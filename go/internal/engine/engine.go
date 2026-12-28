@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -46,6 +47,7 @@ type Engine struct {
 
 	Paused, Blackout bool
 	HandedOver       bool                   // a console runs the lights: send nothing at all
+	Away             map[string]bool        // boxes a console has by itself: send nothing to these
 	Venue            map[string]*config.Map // zone id -> its lights on the grid the whole venue shares
 	Autopilot        *Autopilot
 	Flash            *Flash
@@ -197,6 +199,26 @@ func New(cfg *config.Config, dir string, net Sender) *Engine {
 	return e
 }
 
+// Playing is what the main picture shows, as XI Booking names it: "pattern:Noise" or a file's name.
+func (e *Engine) Playing() string { return playName(e.main.entry) }
+
+func playName(entry string) string {
+	if strings.HasPrefix(entry, patternPrefix) {
+		return entry
+	}
+	return filepath.Base(entry)
+}
+
+// PlayNamed puts what XI Booking calls that name on the main picture.
+func (e *Engine) PlayNamed(name string) error {
+	for _, entry := range e.Playlist() {
+		if playName(entry) == name {
+			return e.Play(entry)
+		}
+	}
+	return fmt.Errorf("%s isn't here", name)
+}
+
 // Problem is the last thing that went wrong while drawing, "" when nothing has.
 func (e *Engine) Problem() string {
 	if p := e.problem.Load(); p != nil {
@@ -216,7 +238,8 @@ func (e *Engine) state(id string) *zoneState {
 	return st
 }
 
-func (e *Engine) mediaDir() string {
+// MediaDir is the folder with the pictures and videos.
+func (e *Engine) MediaDir() string {
 	if filepath.IsAbs(e.Cfg.MediaFolder) {
 		return e.Cfg.MediaFolder
 	}
@@ -355,16 +378,16 @@ func (e *Engine) send() {
 	var order []*universe
 	for i := range e.Cfg.Zones {
 		z := &e.Cfg.Zones[i]
-		if !z.Enabled || z.Problem() != "" {
+		if !z.Enabled || z.Problem() != "" || e.Away[z.IP] {
 			continue
 		}
 		st := e.state(z.ID)
-		if st.enc == nil {
-			continue
-		}
 		rows, cols := z.Rows, z.Cols
 		if len(z.Channels) > 0 {
 			rows, cols = 1, z.Lights()
+		}
+		if len(st.enc) != rows*cols*len(z.Layout) {
+			continue // changed size and couldn't be drawn since
 		}
 		var u *universe
 		patch(z, st.enc, rows, cols, func(port, start int, data []uint8) {
@@ -378,6 +401,12 @@ func (e *Engine) send() {
 		})
 	}
 	for k, u := range e.universes {
+		if e.Away[u.ip] { // as when handed over
+			if u.live == 0 {
+				delete(e.universes, k)
+			}
+			continue
+		}
 		if u.written {
 			// one that got shorter keeps its old length, so the channels nobody uses now go dark
 			u.written, u.dark = false, 0
@@ -415,7 +444,7 @@ func (e *Engine) sendDark() {
 	dark := make([]byte, 512)
 	for i := range e.Cfg.Zones {
 		z := &e.Cfg.Zones[i]
-		if z.Problem() != "" {
+		if z.Problem() != "" || e.Away[z.IP] {
 			continue
 		}
 		for _, port := range Universes(z) {
@@ -681,6 +710,35 @@ func (e *Engine) ApplyScene(id string, seconds *float64, keep map[string]bool, s
 	}
 	e.Cfg.CurrentScene = sc.ID
 	return true
+}
+
+// Show plays what XI Booking says: the scene, and the looks set by hand on top of it. restart = the scene begins now; a
+// zone back from a look of its own joins in where the scene is.
+func (e *Engine) Show(sc *config.Scene, restart bool, own map[string]config.Look, seconds float64) {
+	if restart {
+		e.sceneStart = e.timelineStart()
+	}
+	for i := range e.Cfg.Zones {
+		z := &e.Cfg.Zones[i]
+		if l, ok := own[z.ID]; ok {
+			e.SetLook(z, l, seconds, nil)
+		} else if sc != nil {
+			e.Rejoin(z, sc, seconds)
+		}
+	}
+	e.Cfg.CurrentScene = ""
+	if sc != nil {
+		e.Cfg.CurrentScene = sc.ID
+	}
+}
+
+// Rejoin puts a zone back on the scene that's playing, where it is by now. false = the scene doesn't have it.
+func (e *Engine) Rejoin(z *config.Zone, sc *config.Scene, seconds float64) bool {
+	l, ok := sc.Looks[z.ID]
+	if ok {
+		e.SetLook(z, l, seconds, new(e.sceneStart))
+	}
+	return ok
 }
 
 // SetAutopilot starts it, or with no scenes stops it. New settings for the same scenes carry on where it was.

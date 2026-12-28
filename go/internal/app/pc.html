@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>XI Lighting</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;background:#0c0a09;color:#fafaf9}
+main{max-width:640px;margin:0 auto;padding:24px 16px}
+h1{font-size:24px;margin:0 0 4px}p{margin:4px 0;color:#d6d3d1}
+section{border:2px solid #44403c;border-radius:12px;padding:16px;margin:16px 0}
+h2{font-size:16px;margin:0 0 8px}
+.code{font-size:44px;font-weight:700;letter-spacing:8px;color:#fafaf9}
+.bad{color:#fca5a5}.good{color:#86efac}
+button{font:inherit;border-radius:12px;border:2px solid #a78bfa;background:#1c1917;color:#fafaf9;min-height:48px;padding:8px 16px;margin-top:8px;cursor:pointer}
+li{margin:4px 0}ul{margin:0;padding-left:20px}
+</style></head><body><main>
+<h1>XI Lighting</h1><p id="top"></p>
+<section id="trouble" hidden><p class="bad" id="problem"></p></section>
+<section id="console" hidden><h2 id="who"></h2><p>Nothing is sent to the stage from here meanwhile. It comes back by itself when the console is unplugged.</p><button data-do="takeBack">The console is unplugged</button></section>
+<section id="handed" hidden><h2>The lights are handed over to a console</h2><p>Nothing is sent from here until you take them back.</p><button data-do="takeBack">Take the lights back</button></section>
+<section><h2>XI Booking</h2><p id="booking"></p><p class="code" id="code"></p><button data-do="pair" id="pair">Connect to XI Booking</button></section>
+<section><h2>Light boxes</h2><ul id="boxes"></ul></section>
+<section><h2>Updates</h2><p id="update"></p></section>
+<p>Everything else is in XI Booking, under Lighting.</p>
+</main><script>
+var $=function(id){return document.getElementById(id)};
+function load(){fetch("/state").then(function(r){return r.json()}).then(function(s){
+ if(s.error)throw 0;
+ $("top").textContent="Running at "+s.fps+" pictures a second. Scene: "+(s.scene||"none")+". Version "+s.version+".";$("top").className="good";
+ $("problem").textContent=s.problem;$("trouble").hidden=!s.problem;
+ $("who").textContent=s.console+" has the stage";$("console").hidden=!s.console||s.handedOver;$("handed").hidden=!s.handedOver;
+ $("booking").textContent=s.booking;$("code").textContent=s.code;$("pair").hidden=s.paired||!!s.code;
+ $("update").textContent=s.update||"It looks for updates by itself.";
+ var ul=$("boxes");ul.textContent="";s.boxes.forEach(function(b){var li=document.createElement("li");li.textContent=b.ip+(b.name?" ("+b.name+")":"")+": "+b.health;li.className=b.health==="answering"?"good":b.health==="unknown"?"":"bad";ul.appendChild(li)});
+}).catch(function(){$("top").textContent="The lighting program isn't answering. It starts again by itself. If it stays like this, restart the PC.";$("top").className="bad"})}
+document.querySelectorAll("button").forEach(function(b){b.onclick=function(){fetch("/do",{method:"POST",headers:{"Content-Type":"application/json","X-XI":"1"},body:JSON.stringify({what:b.dataset.do})}).then(load)}});
+load();setInterval(load,2000);
+</script></body></html>
