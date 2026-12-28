@@ -341,4 +341,5 @@ def main():
         f.write(json.dumps(out, separators=(",", ":")).encode())
 
 
-main()
+if __name__ == "__main__":
+    main()

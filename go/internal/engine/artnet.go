@@ -30,6 +30,17 @@ func NewArtNet(bind string) *ArtNet {
 	return &ArtNet{bind: bind, seq: 1, Errors: map[string]string{}}
 }
 
+// Bind changes the address it sends from.
+func (a *ArtNet) Bind(ip string) {
+	if ip == a.bind {
+		return
+	}
+	if a.conn != nil {
+		a.conn.Close()
+	}
+	a.bind, a.conn, a.retryAt = ip, nil, time.Time{}
+}
+
 func (a *ArtNet) open() error {
 	if a.conn != nil && time.Now().Before(a.retryAt) {
 		return nil

@@ -29,6 +29,12 @@ var (
 	imageTypes = []string{".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
 )
 
+// IsMedia is a file the lights can play.
+func IsMedia(name string) bool {
+	t := fileType(name)
+	return slices.Contains(videoTypes, t) || slices.Contains(imageTypes, t)
+}
+
 func fileType(path string) string { return strings.ToLower(filepath.Ext(path)) }
 
 // frameSpec is the picture asked of a media file.
@@ -65,12 +71,12 @@ func openMedia(path string) (media, error) {
 	return nil, fmt.Errorf("unsupported file %s", filepath.Base(path))
 }
 
-// scanMedia lists the media folder by name.
-func scanMedia(dir string) []string {
+// ScanMedia lists the media folder by name.
+func ScanMedia(dir string) []string {
 	var out []string
 	files, _ := os.ReadDir(dir)
 	for _, f := range files {
-		if t := fileType(f.Name()); slices.Contains(videoTypes, t) || slices.Contains(imageTypes, t) {
+		if IsMedia(f.Name()) {
 			out = append(out, filepath.Join(dir, f.Name()))
 		}
 	}
@@ -144,11 +150,18 @@ func stillImage(path string, rows, cols int) (*img.Image, error) {
 	return out, nil
 }
 
-// findFFmpeg looks next to this program first, then in the usual places.
+// FFmpegDir is one more folder that may hold ffmpeg.
+var FFmpegDir string
+
+// findFFmpeg looks next to this program first, then in FFmpegDir and the usual places.
 func findFFmpeg() (string, error) {
+	dirs := []string{FFmpegDir}
 	if exe, err := os.Executable(); err == nil {
+		dirs = []string{filepath.Dir(exe), FFmpegDir}
+	}
+	for _, dir := range dirs {
 		for _, name := range []string{"ffmpeg.exe", "ffmpeg"} {
-			if p := filepath.Join(filepath.Dir(exe), name); isFile(p) {
+			if p := filepath.Join(dir, name); dir != "" && isFile(p) {
 				return p, nil
 			}
 		}

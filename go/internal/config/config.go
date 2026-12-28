@@ -120,7 +120,7 @@ type Config struct {
 	StartWithWindows bool               `json:"start_with_windows"`
 	BookingURL       string             `json:"booking_url"`
 	BookingToken     string             `json:"booking_token"`
-	LinkCache        map[string]any     `json:"link_cache"`
+	LinkCache        any                `json:"link_cache"` // the last state XI Booking sent (internal/link)
 	LinkClaim        int                `json:"link_claim"`
 	SetupDone        []string           `json:"setup_done"`
 	ScenesSent       bool               `json:"scenes_sent"`
@@ -171,7 +171,7 @@ func Parse(v any) (*Config, error) {
 		StartWithWindows: n.flag("start_with_windows", true),
 		BookingURL:       strings.TrimRight(strings.TrimSpace(n.text("booking_url", "https://app.factoryxi.club")), "/"),
 		BookingToken:     strings.TrimSpace(n.text("booking_token", "")),
-		LinkCache:        asFields(in["link_cache"]),
+		LinkCache:        map[string]any{},
 		SetupDone:        []string{},
 		ScenesSent:       n.flag("scenes_sent", false),
 		BeatMotion:       in["beat_motion"] != false,
@@ -183,8 +183,8 @@ func Parse(v any) (*Config, error) {
 	if v, ok := number(or(in, "config_version", 1.0)); in != nil && (!ok || v < 2) { // brightness used to be a dimmer
 		c.Brightness, c.FPS = 0.5, 60
 	}
-	if c.LinkCache == nil {
-		c.LinkCache = map[string]any{}
+	if cache := asFields(in["link_cache"]); cache != nil {
+		c.LinkCache = map[string]any(cache)
 	}
 	for k, v := range asFields(in["area_levels"]) {
 		level, ok := number(v)
@@ -489,19 +489,6 @@ func (z *Zone) Port() int { return z.Net<<8 | z.Subnet<<4 | z.Universe }
 
 // PortName writes an Art-Net address as net:sub:universe.
 func PortName(a int) string { return fmt.Sprintf("%d:%d:%d", a>>8&0x7F, a>>4&0x0F, a&0x0F) }
-
-// Load reads the settings file. When it's damaged (the PC lost power while saving) it uses the copy the Python app
-// keeps beside it. It never writes.
-func Load(path string) (*Config, error) {
-	c, err := read(path)
-	if err == nil {
-		return c, nil
-	}
-	if b, err2 := read(path + ".backup"); err2 == nil {
-		return b, nil
-	}
-	return nil, err
-}
 
 func read(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
