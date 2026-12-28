@@ -89,6 +89,8 @@ func (e *Engine) drawMain(dt float64) {
 	if m.kind != nil {
 		if inBeat && dt > 0 {
 			dt = e.patternDt
+		} else {
+			dt *= e.pace
 		}
 		m.src.t += dt * cfg.PatternSpeed
 	}
@@ -620,7 +622,7 @@ func (f *frame) pattern(z *config.Zone, st *zoneState, look *config.Look, slot s
 	if wide { // one picture everywhere, so it can't move to the beat in some areas only
 		inBeat = f.Beat.On
 	}
-	dt := f.dt
+	dt := f.dt * f.pace
 	if inBeat && dt > 0 {
 		dt = f.patternDt
 	}

@@ -112,7 +112,9 @@ type Tracker struct {
 	nudge   float64 // seconds; more than 0 = lights later
 	last    packet
 	at      float64
-	count   int // beats heard so far, from any deck
+	count   int     // beats heard so far, from any deck
+	tap     float64 // the tempo tapped on a phone, 0 = none
+	tapAt   float64 // when one of its beats fell
 	problem string
 }
 
@@ -142,6 +144,23 @@ func (t *Tracker) Feed(b []byte) bool {
 	return true
 }
 
+// Tap sets the tempo tapped on a phone, for lights that aren't following a deck; at is when one of its beats fell. 0 = none.
+func (t *Tracker) Tap(bpm, at float64) { t.mu.Lock(); t.tap, t.tapAt = bpm, at; t.mu.Unlock() }
+
+// Tapped is the tapped tempo and how many of its beats have passed, ok false when there is none.
+func (t *Tracker) Tapped() (bpm, beats float64, ok bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.tap <= 0 {
+		return 0, 0, false
+	}
+	return t.tap, t.tapped(), true
+}
+
+func (t *Tracker) tapped() float64 { return (t.Clock() - t.nudge - t.tapAt) * t.tap / 60 }
+
+func (t *Tracker) playing() bool { return t.count > 0 && t.Clock()-t.at < noBeatAfter }
+
 // place is how many beats from the last one heard, and how far through that beat. Nudged later, the lights are still
 // finishing the beat before (-1) when a new one is heard; nudged earlier, they start the next (+1) just before it.
 func (t *Tracker) place() (k, frac float64, ok bool) {
@@ -163,11 +182,18 @@ func (t *Tracker) place() (k, frac float64, ok bool) {
 	return 0, min(1, since), true
 }
 
-// Phase is 0 on the beat (or the bar's first beat) to 1 at the next. ok false = no beat for a while.
+// Phase is 0 on the beat (or the bar's first beat) to 1 at the next, heard or tapped. ok false = no beat for a while.
 func (t *Tracker) Phase(bar bool) (float64, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	k, frac, ok := t.place()
+	if !ok && t.tap > 0 {
+		beats := t.tapped()
+		if bar { // the tapped beat counts as a bar's first
+			beats /= 4
+		}
+		return beats - math.Floor(beats), true
+	}
 	if !ok || !bar {
 		return frac, ok
 	}
@@ -191,7 +217,7 @@ func (t *Tracker) Beats() (float64, bool) {
 func (t *Tracker) Heard() (heard bool, bpm float64, deck int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.count == 0 || t.Clock()-t.at >= noBeatAfter {
+	if !t.playing() {
 		return false, 0, 0
 	}
 	return true, math.Round(t.last.bpm*10) / 10, t.last.device

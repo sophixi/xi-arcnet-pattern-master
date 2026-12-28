@@ -123,6 +123,7 @@ type Link struct {
 	addresses   []string
 	nextAddress float64
 	testID      string
+	tapID       string // the tapped tempo followed now
 	scanAsked   string
 	scan        *boxes.Scan
 	consoles    []boxes.Console // who has the stage
@@ -169,6 +170,7 @@ func (l *Link) start() {
 		s.Test, s.Aiming, s.Flash, s.Watch = nil, nil, nil, nil
 		l.goneDone = s.ConsoleGone.id() // another console may be there by now
 		l.apply(true)
+		l.tapID = "" // the tempo is right, the beat's place comes with the first answer
 		l.media.list(l, s.Media)
 		l.Push.Configure(s.Push)
 	}
@@ -310,6 +312,8 @@ func (l *Link) Unpair() {
 	l.state = nil
 	l.eng.SetAutopilot(engine.Autopilot{})
 	l.eng.HandedOver, l.eng.Flash, l.eng.Watch = false, nil, nil
+	l.tapID = ""
+	l.eng.Tracker.Tap(0, 0) // nobody could change it any more
 }
 
 func (l *Link) disconnect(why string) {
@@ -342,7 +346,12 @@ func (l *Link) sync() {
 	l.syncing = true
 	known, token, n := l.known, l.token(), l.reportN
 	l.do(func() func() {
+		clock := l.eng.Tracker.Clock
+		asked := clock()
 		s, err := l.server.sync(token, known)
+		if err == nil && s.Tempo != nil {
+			s.beatAt = (asked+clock())/2 - s.Tempo.SinceBeatMS/1000 // half the round trip was the answer's way here
+		}
 		return func() {
 			l.syncing = false
 			if token != l.token() {

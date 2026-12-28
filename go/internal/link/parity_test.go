@@ -124,7 +124,8 @@ func (r *rig) begin(t testing.TB, settings any) {
 	r.step(0)
 	e := engine.New(cfg, r.dir, r.out)
 	clock := func() float64 { return r.t }
-	e.Clock, e.Mono, e.Tracker.Clock = clock, clock, clock
+	e.Clock, e.Mono = clock, clock
+	e.Tracker.Clock = func() float64 { return float64(r.micros.Load()) / 1e6 } // requests in the background read it too
 	l := New(e, noBoxes{}, "test")
 	l.server, l.now = silent{}, r.wall
 	l.cueCheck, l.cueMono = r.wall(), r.t

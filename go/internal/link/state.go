@@ -32,6 +32,7 @@ type State struct {
 	ShowUntil  string             `json:"showUntil,omitempty"` // a show is on until then: don't restart for an update
 	Autopilot  *AutopilotIn       `json:"autopilot"`
 	HandedOver bool               `json:"handedOver"`
+	Tempo      *TempoIn           `json:"tempo"` // tapped on a phone, for lights that aren't following a CDJ
 	Venue      map[string]any     `json:"venue,omitempty"`
 	Groups     *[]Group           `json:"groups,omitempty"` // left out by an older XI Booking: nothing changes
 	Setup      *Setup             `json:"setup,omitempty"`
@@ -54,6 +55,7 @@ type State struct {
 	Watch  *WatchIn `json:"watch,omitempty"`
 
 	scenes []config.Scene // Scenes, checked
+	beatAt float64        // when Tempo's beat fell, on the tracker's clock. A saved state doesn't know: any place will do
 }
 
 type (
@@ -74,6 +76,11 @@ type (
 		BPM    float64  `json:"bpm"`
 		Loops  int      `json:"loops"`
 		Scenes []string `json:"scenes"`
+	}
+	TempoIn struct {
+		BPM         float64 `json:"bpm"`
+		ID          string  `json:"id"` // a new one for every new tap
+		SinceBeatMS float64 `json:"sinceBeatMs"`
 	}
 	// Group is lights added on XI Booking's Lights page: one zone here.
 	Group struct {

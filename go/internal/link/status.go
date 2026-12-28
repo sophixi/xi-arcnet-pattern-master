@@ -13,7 +13,7 @@ import (
 )
 
 // knows is what this version can do, for XI Booking to say "update the lighting PC first" instead of trying.
-var knows = []string{"timeline", "wide", "lights", "flash", "autopilot", "channels", "handover", "consoles"}
+var knows = []string{"timeline", "wide", "lights", "flash", "autopilot", "channels", "handover", "consoles", "tempo"}
 
 // XI Booking reads this much and no more (its src/lib/lighting.ts MAX_ZONES and MAX_MEDIA, and the route's MAX_BODY).
 const (
