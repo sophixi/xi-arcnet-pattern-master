@@ -511,7 +511,7 @@ def wall_places(z, rows, cols):
         n, down = (m["cols"], m["rows"]) if m else (cols, rows)
         if n == 1:
             a, y, n, down = y, a, down, n
-        if z["area"] == VENUE:  # the grid is finer than the lights: one bar at a time would leave most of it dark
+        if z.get("area") == VENUE:  # the grid is finer than the lights: one bar at a time would leave most of it dark
             n = min(n, VENUE_COLUMNS)
         k = nearest_cell(a, n)
         low = (y > 0.5 if down > 1 else a > 0.5).astype(int)
