@@ -70,6 +70,8 @@ cd go && XI_GOLDEN=/tmp/many.json.gz go test ./internal/link -run Parity
 
 The recordings in git were made Dec 27 from main plus two branches that weren't merged yet: `claude/project-thread-71uo4i` (ccb0fea: venue-wide patterns, timelines, single lights) and `claude/project-thread-czzm3q` (aa4e749: wall patterns as the main picture, low and high brightness). Recording again needs both.
 
+Only here, not in Python: a **tapped tempo** (`tempo` in the sync, Dec 28). While no CDJ is heard, patterns, colours and timelines everywhere run at its share of 120 BPM, and Beat sync's areas pulse on it (`Tracker.Tap`, `Engine.pace`, `Link.applyTempo`).
+
 Different on purpose: after a restart the main picture comes back (the Python app forgets it and shows Noise); the Python app's test mode for its own window isn't here; a paused show really stops (in Python, patterns in Beat sync's areas keep moving); the main picture isn't drawn when no zone shows it.
 
 ## Speed

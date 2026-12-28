@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -228,5 +229,38 @@ func TestWithABooking(t *testing.T) {
 	until("told to pair again", func() bool { return l.Status == Off })
 	if !color(255, 0, 0) || cfg.BookingToken != "" {
 		t.Fatal("the lights keep their look when the PC is disconnected")
+	}
+}
+
+func TestTappedTempo(t *testing.T) {
+	r := &rig{dir: t.TempDir(), t: 1e9}
+	r.begin(t, map[string]any{"config_version": 2})
+	tapped := func() (float64, float64) {
+		bpm, beats, _ := r.eng.Tracker.Tapped()
+		return bpm, math.Round((beats-math.Floor(beats))*1000) / 1000
+	}
+	say := func(version string, in *TempoIn, beatAt float64) {
+		r.synced(&State{Changed: true, Version: version, Tempo: in, beatAt: beatAt}, nil)
+	}
+	say("1", &TempoIn{BPM: 120, ID: "a"}, r.t-0.1)
+	if bpm, at := tapped(); bpm != 120 || at != 0.2 {
+		t.Fatal(bpm, at)
+	}
+	say("2", &TempoIn{BPM: 120, ID: "a"}, r.t-0.3) // the same tap in a later answer
+	if _, at := tapped(); at != 0.2 {
+		t.Fatal("the same tap moved the beat:", at)
+	}
+	say("3", &TempoIn{BPM: 900, ID: "b"}, r.t)
+	if bpm, at := tapped(); bpm != maxTempo || at != 0 {
+		t.Fatal(bpm, at)
+	}
+	r.Mode = Local
+	say("4", nil, 0)
+	if bpm, _ := tapped(); bpm != maxTempo {
+		t.Fatal("local control keeps the last tempo")
+	}
+	r.GoRemote()
+	if bpm, _ := tapped(); bpm != 0 {
+		t.Fatal("no tempo any more, but still", bpm)
 	}
 }

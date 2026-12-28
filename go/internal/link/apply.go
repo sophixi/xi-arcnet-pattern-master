@@ -14,6 +14,8 @@ const (
 	setupKept  = 300 // ids of changes already made
 	changeFade = 0.3 // seconds, for anything that isn't a new scene
 	maxHeld    = 120.0
+	minTempo   = 60.0 // beats a minute
+	maxTempo   = 200.0
 )
 
 // apply makes the lights match the state; first = after a start or Back to remote, without fades.
@@ -45,6 +47,7 @@ func (l *Link) apply(first bool) {
 		return
 	}
 	l.quick = quick{} // XI Booking's state is the truth again
+	l.applyTempo(s)
 	own := map[string]config.Look{}
 	keep := map[string]bool{}
 	for id, look := range s.Overrides {
@@ -101,6 +104,17 @@ func (l *Link) apply(first bool) {
 			l.server.post(token, map[string]any{"applied": map[string]any{"version": v, "at": at}, "sentAt": stamp(l.now())})
 			return func() {} // the next status report says the same
 		})
+	}
+}
+
+// applyTempo follows a tapped tempo. The same tap again keeps the beat where it is.
+func (l *Link) applyTempo(s *State) {
+	if s.Tempo == nil || s.Tempo.BPM <= 0 {
+		l.tapID = ""
+		l.eng.Tracker.Tap(0, 0)
+	} else if s.Tempo.ID != l.tapID || l.tapID == "" {
+		l.tapID = s.Tempo.ID
+		l.eng.Tracker.Tap(clamp(s.Tempo.BPM, minTempo, maxTempo), s.beatAt)
 	}
 }
 

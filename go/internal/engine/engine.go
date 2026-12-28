@@ -64,6 +64,7 @@ type Engine struct {
 	colourClock float64 // what colour changes count by, the same for every zone
 	beatClock   float64 // the same bent to the beat: half a second is one beat
 	patternDt   float64
+	pace        float64 // how fast patterns run: 1, or a tapped tempo's share of 120 BPM
 	beatPos     *float64
 	pilotPos    *float64
 	sceneStart  float64
@@ -257,7 +258,7 @@ func (e *Engine) Tick(dt float64) {
 		step = 0
 	} else {
 		e.patternDt = e.motion(dt)
-		e.colourClock += dt
+		e.colourClock += dt * e.pace
 		e.beatClock += e.patternDt
 		e.runAutopilot(dt)
 	}
@@ -510,9 +511,14 @@ func (e *Engine) Close() {
 // ---- time and the beat
 
 // motion is how far patterns move this frame. Normally dt. While the CDJs play and Beat sync is on it follows the beat
-// instead: the tempo sets the speed (normal at 120 BPM) and each beat gives the motion a push.
+// instead: the tempo sets the speed (normal at 120 BPM) and each beat gives the motion a push. A tapped tempo sets the
+// speed everywhere, without the push and with Beat sync off too.
 func (e *Engine) motion(dt float64) float64 {
 	e.Tracker.SetNudge(float64(e.Cfg.BeatNudgeMS) / 1000)
+	e.pace = 1
+	if bpm, _, ok := e.Tracker.Tapped(); ok {
+		e.pace = bpm / beat.MotionBPM
+	}
 	var pos *float64
 	if e.Beat.On && e.Cfg.BeatMotion {
 		if b, ok := e.Tracker.Beats(); ok {
@@ -524,7 +530,7 @@ func (e *Engine) motion(dt float64) float64 {
 	if d, ok := moved(before, pos); ok {
 		return d * 60 / beat.MotionBPM
 	}
-	return dt
+	return dt * e.pace
 }
 
 // moved is the beats between two moments; not ok when one is missing or it's a jump (another deck, a long gap).
@@ -536,12 +542,14 @@ func moved(from, to *float64) (float64, bool) {
 	return d, d >= 0 && d <= 2
 }
 
-// timelineStart is now, for a timeline that begins now: on the nearest beat when the DJ's beat is followed.
+// timelineStart is now, for a timeline that begins now: on the nearest beat when the DJ's or a tapped one is followed.
 func (e *Engine) timelineStart() float64 {
-	if e.beatPos == nil {
+	_, p, ok := e.Tracker.Tapped()
+	if e.beatPos != nil {
+		p = *e.beatPos
+	} else if !ok {
 		return e.beatClock
 	}
-	p := *e.beatPos
 	return e.beatClock - (p-math.Floor(p+0.5))*60/beat.MotionBPM
 }
 
