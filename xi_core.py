@@ -13,6 +13,7 @@ runs the engine without a window.
 """
 import copy
 import json
+import math
 import re
 import os
 import shutil
@@ -53,14 +54,28 @@ MAX_PIXEL_ROWS = 48
 MAX_PIXEL_COLS = 1200
 SCROLL_COLS_PER_SECOND = 8   # words and drawings scroll this many bulbs a second per 1 of speed
 MAX_FADE = 10.0
+# Where a pattern's colours show (XI Booking's src/lib/lighting.ts COLOR_BY): the brighter the light the further along
+# the palette; spread left to right; bottom to top; one per bar; mixed light by light; all lights together, in turn
+COLOR_BY = ["brightness", "across", "up", "bars", "mixed", "time"]
+MAX_EXTRA_COLORS = 4
+MIN_COLOR_EVERY = 0.5            # faster than this whole areas would flash
 DEFAULT_LOOK = {
     "mode": "follow",
     "color": "#ffffff",          # solid colour, or the bright end of a pattern
     "color2": "#000000",         # the dark end of a pattern (black = pattern fades to off)
+    "colors": [],                # up to 4 more colours for a pattern (Dec 28)
+    "amounts": [],               # 1-5 for color and each of colors: how much of the pattern it gets
+    "colorBy": "brightness",     # where each colour shows: see COLOR_BY
+    "colorEvery": 0.0,           # seconds between colour changes (0 = the colours stay where they are)
+    "colorBlend": "soft",        # "soft" fades from colour to colour, "hard" has clean edges
     "level": 1.0,                # 0-1 brightness of this look
     "pattern": "Noise",
     "speed": 1.0,
     "scale": 1.0,
+    "turn": 0,                   # degrees clockwise the whole pattern is turned (Dec 28)
+    "mirror": "none",            # "sides": the right half copies the left; "ends": the bottom copies the top; "both"
+    "reverse": False,            # patterns that run in or out, or spin: the other way (Pattern.reverses)
+    "offset": 1.0,               # patterns whose rows take turns: how far apart, 0 = all together (Pattern.offset)
     "media": "",                 # file name inside the media folder; still pictures: speed 0 = still, more = scroll
     "pixels": "",                # mode "draw": rows of digits 0-9 joined by "/" (made on Lighting → Live)
     "text": "",                  # the words the drawing was made from (shown only)
@@ -190,6 +205,13 @@ def hex_to_bgr(c):
     return (int(c[5:7], 16), int(c[3:5], 16), int(c[1:3], 16))
 
 
+def _amount(v):
+    try:
+        return int(clamp(round(float(v)), 1, 5))
+    except (TypeError, ValueError, OverflowError):
+        return 1
+
+
 def normalize_look(look):
     out = dict(DEFAULT_LOOK)
     if isinstance(look, dict):
@@ -204,8 +226,26 @@ def normalize_look(look):
         out["scale"] = clamp(float(out["scale"]), 0.25, 4.0)
     except (TypeError, ValueError):
         out["level"], out["speed"], out["scale"] = 1.0, 1.0, 1.0
+    try:
+        out["turn"] = int(math.floor(float(out["turn"]) + 0.5)) % 360
+        out["offset"] = clamp(float(out["offset"]), 0.0, 2.0)
+    except (TypeError, ValueError, OverflowError):
+        out["turn"], out["offset"] = 0, 1.0
+    out["mirror"] = out["mirror"] if out["mirror"] in MIRRORS else "none"
+    out["reverse"] = out["reverse"] is True
     if out["pattern"] not in xi_patterns.PATTERNS:
         out["pattern"] = "Noise"
+    more = out["colors"] if isinstance(out["colors"], list) else []
+    out["colors"] = [normalize_color(c, "#ffffff") for c in more[:MAX_EXTRA_COLORS]]
+    amounts = out["amounts"] if isinstance(out["amounts"], list) else []
+    out["amounts"] = [_amount(amounts[i]) if i < len(amounts) else 1 for i in range(1 + len(out["colors"]))]
+    out["colorBy"] = out["colorBy"] if out["colorBy"] in COLOR_BY else "brightness"
+    try:
+        every = clamp(float(out["colorEvery"]), 0.0, 60.0)
+    except (TypeError, ValueError):
+        every = 0.0
+    out["colorEvery"] = max(MIN_COLOR_EVERY, every) if every > 0 else (4.0 if out["colorBy"] == "time" else 0.0)
+    out["colorBlend"] = "hard" if out["colorBlend"] == "hard" else "soft"
     out["media"] = os.path.basename(str(out["media"] or ""))
     out["pixels"] = normalize_pixels(out["pixels"])
     out["text"] = "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in str(out["text"] or ""))[:120]
@@ -260,10 +300,69 @@ def normalize_map(m, pixels):
     if not isinstance(m, dict) or not isinstance(m.get("xy"), list) or len(m["xy"]) != pixels:
         return None
     try:
-        return {"rows": int(clamp(int(m["rows"]), 1, MAX_MAP_CELLS)), "cols": int(clamp(int(m["cols"]), 1, MAX_MAP_CELLS)),
-                "xy": [[clamp(float(x), 0.0, 1.0), clamp(float(y), 0.0, 1.0)] for x, y in m["xy"]]}
+        out = {"rows": int(clamp(int(m["rows"]), 1, MAX_MAP_CELLS)), "cols": int(clamp(int(m["cols"]), 1, MAX_MAP_CELLS)),
+               "xy": [[clamp(float(x), 0.0, 1.0), clamp(float(y), 0.0, 1.0)] for x, y in m["xy"]]}
     except (TypeError, ValueError, KeyError, OverflowError):
         return None
+    # Dec 28: the area's bars as lines of lights. `bars` x `len`, and each pixel's [bar, place along it]; bars run top to
+    # bottom or left to right whichever end their first section is at. `gap` = the widest empty stretch, in cells.
+    try:
+        at = [[int(b), int(p)] for b, p in m["at"]]
+        bars, length = int(m["bars"]), int(m["len"])
+        if len(at) == pixels and 1 <= bars <= 512 and 1 <= length <= MAX_SECTIONS and all(
+                0 <= b < bars and 0 <= p < length for b, p in at):
+            out.update(bars=bars, len=length, at=at)
+        out["gap"] = [clamp(float(g), 1.0, float(MAX_MAP_CELLS)) for g in m["gap"]][:2]
+        if len(out["gap"]) != 2 or not all(np.isfinite(g) for g in out["gap"]):
+            out["gap"] = [1.0, 1.0]
+    except (TypeError, ValueError, KeyError, OverflowError):
+        out["gap"] = [1.0, 1.0]
+    return out
+
+
+def light_places(z, rows, cols):
+    """For a pattern's colours: every pixel's x and y (0-1), its bar and a number of its own, as rows x cols arrays
+    (1 x pixels for a zone with a layout). One bar on its own counts light by light."""
+    m = z.get("map")
+    if not m:
+        r, c = np.mgrid[0:rows, 0:cols]
+        return c / max(1, cols - 1), r / max(1, rows - 1) if rows > 1 else np.full((rows, cols), 0.5), c if rows == 1 else r, r * 1000 + c
+    xy = np.asarray(m["xy"], np.float64)[None]
+    at = np.asarray(m.get("at") or [[i, 0] for i in range(xy.shape[1])])[None]
+    unit = at[..., 1] if m.get("bars") == 1 else at[..., 0]
+    return xy[..., 0], xy[..., 1], unit, at[..., 0] * 1000 + at[..., 1]
+
+
+MIRRORS = ("none", "sides", "ends", "both")
+TURN_LANES = 8  # patterns that run along bars, turned: this many lines across the area
+
+
+def mirror_places(m, mirror):
+    """For each pixel of a layout, the pixel whose place it takes: with "sides" the right half copies the left, with
+    "ends" the bottom copies the top. The nearest pixel to the mirrored spot (the first, when two are as near)."""
+    xy = np.asarray(m["xy"], np.float64)
+    want = xy.copy()
+    for k, on in ((0, mirror in ("sides", "both")), (1, mirror in ("ends", "both"))):
+        if on:
+            want[:, k] = np.where(xy[:, k] > 0.5 + 1e-6, 1 - xy[:, k], xy[:, k])
+    d = ((want[:, None] - xy[None]) ** 2).sum(axis=2)
+    return np.floor(d * 1e6 + 0.5).argmin(axis=1)
+
+
+def turn_places(x, y, rows, cols, turn):
+    """A picture turned `turn` degrees clockwise over a rows x cols area: where each place (0-1) falls on the picture
+    (0-1), and the rows and columns the picture needs to cover the whole area."""
+    a = math.radians(turn)
+    ca, sa = round(math.cos(a), 9), round(math.sin(a), 9)
+    px, py = (x - 0.5) * (cols - 1), (y - 0.5) * (rows - 1)
+    ex, ey = (cols - 1) * abs(ca) + (rows - 1) * abs(sa), (cols - 1) * abs(sa) + (rows - 1) * abs(ca)
+    u = np.clip((px * ca + py * sa) / ex + 0.5, 0, 1) if ex > 1e-6 else np.full_like(px, 0.5)
+    v = np.clip((py * ca - px * sa) / ey + 0.5, 0, 1) if ey > 1e-6 else np.full_like(px, 0.5)
+    return u, v, int(math.floor(ey + 0.5)) + 1, int(math.floor(ex + 0.5)) + 1
+
+
+def nearest_cell(v, n):
+    return np.floor(np.asarray(v, np.float64) * (n - 1) + 0.5).astype(int)
 
 
 def map_sample(grid, m):
@@ -372,7 +471,7 @@ def is_strobe(look):
         return False
     if look["pattern"] in ("Static", "Lightning"):
         return True
-    return look["pattern"] in ("Sparkle", "Scanner", "Theater Chase", "Heartbeat") and look["speed"] >= 2
+    return look["pattern"] in ("Sparkle", "Scanner", "Theater Chase", "Heartbeat", "Bar Chase") and look["speed"] >= 2
 
 
 def area_names(zones):
@@ -1332,6 +1431,10 @@ class Engine:
         self._lut = None
         self.test_zone = None     # index: "Test this zone" lights only that zone with the test grid
         self.area_frames = {}     # this frame's pattern pictures, shared by an area's lights with a layout
+        # what patterns' colour changes count by, the same for every zone so areas change together: seconds, and (in
+        # Beat sync's areas) seconds bent to the beat, where half a second is one beat
+        self.colour_clock = self.beat_clock = 0.0
+        self.mirrors = {}         # (zone id, mirror) -> (its layout, mirror_places)
         self.zone_src = {}        # (zone id, slot) -> (key, pattern or media source)
         self.fades = {}           # zone id -> {"from": look, "t": seconds done, "dur": seconds}
         self.bad_media = {}       # path -> when to try a missing or broken file again (monotonic seconds)
@@ -1512,9 +1615,9 @@ class Engine:
         look on its area's grid, then each pixel takes the colour where it hangs."""
         rows, cols = z["rows"], z["cols"]
         mode = look["mode"]
-        place = z.get("map") if mode in ("follow", "pattern", "draw", "media") else None
+        place = z.get("map") if mode in ("follow", "draw", "media") else None
         if place:
-            k = 1 if mode == "draw" or (mode == "pattern" and xi_patterns.PATTERNS[look["pattern"]].grid) else MAP_DETAIL
+            k = 1 if mode == "draw" else MAP_DETAIL
             rows, cols = (1 if place["rows"] == 1 else place["rows"] * k), (1 if place["cols"] == 1 else place["cols"] * k)
         color_zone = not is_white_only(z["layout"])
         if mode == "follow":
@@ -1528,26 +1631,7 @@ class Engine:
             grid = np.empty((rows, cols, 3), np.uint8)
             grid[:] = c
         elif mode == "pattern":
-            # lights of one area with a layout and the same pattern share one picture, so it runs across all of them
-            shared = (z["area"], slot, rows, cols, look["pattern"], look["speed"], look["scale"]) if place else None
-            v = self.area_frames.get(shared) if place else None
-            if v is None:
-                p = self._zone_source(z["id"], slot, ("pattern", look["pattern"]),
-                                      lambda: xi_patterns.PATTERNS[look["pattern"]]())
-                p.upright = bool(place)
-                p.step(self.pattern_dt if self.pattern_dt is not None and self.in_beat(z) else dt, look["speed"])
-                if p.grid:
-                    v = p.render(rows, cols, look["scale"])
-                else:
-                    f = 4 // MAP_DETAIL if place else 4  # the same maths per light either way
-                    v = p.render(max(4, rows * f), max(4, cols * f), look["scale"])
-                    v = cv2.resize(np.ascontiguousarray(v, np.float32), (cols, rows), interpolation=cv2.INTER_AREA)
-                if place:
-                    self.area_frames[shared] = v
-            v = np.clip(np.asarray(v, np.float32).reshape(rows, cols), 0, 1)[..., None]
-            hi = np.array(hex_to_bgr(look["color"]) if color_zone else (255, 255, 255), np.float32)
-            lo = np.array(hex_to_bgr(look["color2"]) if color_zone else (0, 0, 0), np.float32)
-            grid = np.clip(lo + (hi - lo) * v + 0.5, 0, 255).astype(np.uint8)
+            return self.render_pattern(z, look, slot, dt)
         elif mode == "draw":
             st = self._zone_source(z["id"], slot, ("draw", look["pixels"]), lambda: {"scroll": 0.0})
             st["scroll"] += dt * look["speed"] * SCROLL_COLS_PER_SECOND
@@ -1578,6 +1662,81 @@ class Engine:
         if look["level"] < 1.0:
             grid = (grid.astype(np.float32) * look["level"]).astype(np.uint8)
         return grid
+
+    def mirrored(self, z, mirror):
+        """mirror_places for a zone, worked out again only when its layout changes."""
+        key = (z["id"], mirror)
+        had = self.mirrors.get(key)
+        if had is None or had[0] is not z["map"]:
+            had = self.mirrors[key] = (z["map"], mirror_places(z["map"], mirror))
+        return had[1]
+
+    def render_pattern(self, z, look, slot, dt):
+        """render_look for a pattern: its brightness per light, then the look's colours."""
+        place, turn, mirror = z.get("map"), look["turn"], look["mirror"]
+        cls = xi_patterns.PATTERNS[look["pattern"]]
+        x, y, unit, cell = light_places(z, z["rows"], z["cols"])
+        at = np.asarray(place["at"])[None] if place and place.get("len", 1) > 1 else None
+        if mirror != "none":  # a light on the copying half takes the place, bar and colour of the one it copies
+            if place:
+                f = self.mirrored(z, mirror)
+                x, y, unit, cell = x[:, f], y[:, f], unit[:, f], cell[:, f]
+                at = at[:, f] if at is not None else None
+            else:
+                r, c = np.mgrid[0:z["rows"], 0:z["cols"]]
+                r = np.minimum(r, z["rows"] - 1 - r) if mirror in ("ends", "both") else r
+                c = np.minimum(c, z["cols"] - 1 - c) if mirror in ("sides", "both") else c
+                x, y, unit, cell = x[r, c], y[r, c], unit[r, c], cell[r, c]
+        lines = bool(cls.along and at is not None and turn % 180 == 0)  # drawn bar by bar, along each bar
+        gap = tuple(place["gap"]) if place else (1.0, 1.0)
+        if lines:
+            rows, cols = place["bars"], place["len"]
+            r, c = at[..., 0], at[..., 1]
+            if turn == 180:
+                r, c = rows - 1 - r, cols - 1 - c
+        else:
+            rows, cols = (place["rows"], place["cols"]) if place else (z["rows"], z["cols"])
+            u, v = x, y
+            if turn:
+                a = math.radians(turn)
+                ca, sa = abs(math.cos(a)), abs(math.sin(a))
+                gap = (gap[0] * ca + gap[1] * sa, gap[0] * sa + gap[1] * ca)
+                u, v, rows, cols = turn_places(x, y, rows, cols, turn)
+                if cls.along and turn % 180:
+                    rows = min(rows, TURN_LANES)
+            if place and not cls.grid:
+                rows, cols = (1 if rows == 1 else rows * MAP_DETAIL), (1 if cols == 1 else cols * MAP_DETAIL)
+            r, c = nearest_cell(v, rows), nearest_cell(u, cols)
+        in_beat = self.pattern_dt is not None and self.in_beat(z)
+        # lights of one area with a layout and the same pattern share one picture, so it runs across all of them
+        shared = (z["area"], slot, rows, cols, look["pattern"], look["speed"], look["scale"], turn, look["reverse"], look["offset"]) if place else None
+        v = self.area_frames.get(shared) if place else None
+        if v is None:
+            p = self._zone_source(z["id"], slot, ("pattern", look["pattern"]), cls)
+            p.upright = bool(place) or bool(cls.along and turn % 180)
+            p.gap, p.offset = gap, look["offset"]
+            p.step(self.pattern_dt if in_beat else dt, look["speed"])
+            clock = p.t
+            if look["reverse"] and cls.reverses:
+                p.t = -clock
+            if p.grid:
+                v = p.render(rows, cols, look["scale"])
+            else:
+                f = 4 // MAP_DETAIL if place else 4  # the same maths per light either way
+                v = p.render(max(4, rows * f), max(4, cols * f), look["scale"])
+                v = cv2.resize(np.ascontiguousarray(v, np.float32), (cols, rows), interpolation=cv2.INTER_AREA)
+            p.t = clock
+            v = np.clip(np.asarray(v, np.float32).reshape(rows, cols), 0, 1)
+            if place:
+                self.area_frames[shared] = v
+        v = v[r, c]
+        if is_white_only(z["layout"]):
+            grid = np.repeat((255 * v)[..., None], 3, axis=2)
+        else:
+            colours = dict(look, pal=[hex_to_bgr(c) for c in [look["color"]] + look["colors"]], bg=hex_to_bgr(look["color2"]))
+            grid = xi_patterns.colour_lights(v, colours, x, y, unit, cell, self.beat_clock if in_beat else self.colour_clock)
+        grid = np.clip(grid + 0.5, 0, 255).astype(np.uint8)
+        return (grid.astype(np.float32) * look["level"]).astype(np.uint8) if look["level"] < 1.0 else grid
 
     def set_look(self, zone_index, look, fade=0.0):
         """Change one zone's look, fading from the old one over `fade` seconds."""
@@ -1704,6 +1863,8 @@ class Engine:
             if self.test_mode or self.test_zone is not None:
                 self.test_t += dt
             self.pattern_dt = self.motion_dt(dt)
+            self.colour_clock += dt
+            self.beat_clock += self.pattern_dt
             if not self.test_mode and self.source:
                 try:
                     follow_in_beat = any(self.in_beat(z) for z in cfg["zones"]
@@ -2034,6 +2195,50 @@ def core_selftest():
         e4.tick(0.05)
         col = e4.zone_grids[0][0, :, 2].astype(int)
         assert (np.diff(col) >= 0).all(), col
+    # bars (Dec 28): "along" patterns run down each bar, one row per bar, and the colours know which bar a light is on
+    plain = normalize_map({"rows": 2, "cols": 2, "xy": [[0, 0]] * 16}, 16)
+    assert plain.get("len", 1) == 1, "an older XI Booking sends no bars"
+    e4.cfg["zones"][0] = normalize_zone(dict(e4.cfg["zones"][0], map={
+        "rows": 17, "cols": 9, "xy": bars_xy, "bars": 2, "len": 8,
+        "at": [[b, 7 - s] for b in range(2) for s in range(8)], "gap": [4, 1]}))
+    del e4.cfg["zones"][1]
+    e4.set_look(0, {"mode": "pattern", "pattern": "Bar Fill", "color": "#ff0000", "colors": ["#0000ff"], "colorBy": "bars"})
+    lit = 0
+    for _ in range(80):
+        e4.tick(0.05)
+        g = e4.zone_grids[0][0].astype(int)
+        assert g[:8, 0].max() == 0 and g[8:, 2].max() == 0, "bar 1 red, bar 2 blue"
+        assert (np.diff(g[:8, 2]) <= 1).all(), "fills from the bottom (section 1 here)"
+        lit = max(lit, g[:8, 2].min())
+    assert lit > 200, "and fills up"
+    look = normalize_look({"mode": "pattern", "pattern": "Gradient", "colors": ["#00ff00", "blue"] + ["#0000ff"] * 5,
+                           "amounts": [2, 9, "x"], "colorBy": "time", "colorEvery": 0})
+    assert len(look["colors"]) == 4 and look["amounts"][:2] == [2, 5] and len(look["amounts"]) == 5 and look["colorEvery"] == 4, look
+    assert normalize_look(look) == look and normalize_look({"colorBy": "sideways", "colorEvery": 0.01})["colorBy"] == "brightness"
+    v, spots = np.ones((1, 4)), (np.array([[0, .3, .6, 1]]), np.zeros((1, 4)), np.array([[0, 1, 2, 3]]), np.array([[0, 1, 2, 3]]))
+    two = {"pal": [(0, 0, 255), (255, 0, 0)], "bg": (0, 0, 0), "amounts": [1, 1], "colorEvery": 2.0, "colorBlend": "hard"}
+    paint = lambda by, t: [int(c[2] > 0) for c in xi_patterns.colour_lights(v, dict(two, colorBy=by), *spots, t)[0]]
+    assert paint("time", 1.9) == [1, 1, 1, 1] and paint("time", 2.1) == [0, 0, 0, 0], "all change together"
+    assert paint("bars", 0) == [1, 0, 1, 0] and paint("bars", 2.1) == [0, 1, 0, 1], "bars swap"
+    assert paint("across", 0)[:3] == [1, 1, 0], "left half, right half"
+    # turned pictures cover the turned area; mirrored, the bottom bar shows what the top one does
+    u, _, rr, cc = turn_places(np.array([0.0, 1.0]), np.array([0.5, 0.5]), 12, 35, 90)
+    assert (rr, cc) == (35, 12) and np.allclose(u, 0.5), (rr, cc, u)
+    u, vv, _, _ = turn_places(np.array([0.0]), np.array([0.0]), 12, 35, 180)
+    assert (u[0], vv[0]) == (1, 1)
+    e4.set_look(0, {"mode": "pattern", "pattern": "Row Cascade (random)", "color": "#ff0000", "mirror": "ends"})
+    for _ in range(10):
+        e4.tick(0.05)
+        g = e4.zone_grids[0][0, :, 2]
+        assert (g[8:] == g[:8][::-1]).all(), "the bottom bar copies the top one"
+    for name in xi_patterns.PATTERNS:
+        for turn in (0, 45, 90, 180):
+            e4.set_look(0, {"mode": "pattern", "pattern": name, "turn": turn, "reverse": True, "offset": 0, "mirror": "both"})
+            e4.tick(0.05)
+            assert e4.zone_grids[0].shape == (1, 16, 3), name
+    look = normalize_look({"turn": -90, "mirror": "x", "reverse": 1, "offset": 9})
+    assert (look["turn"], look["mirror"], look["reverse"], look["offset"]) == (270, "none", False, 2.0)
+    e4.set_look(0, {"mode": "pattern", "pattern": "Bounce", "color": "#ff0000"})
     # a follow look takes the main picture where each pixel hangs
     e4.set_look(0, {"mode": "follow"})
     e4.canvas = np.zeros((e4.cfg["canvas_h"], e4.cfg["canvas_w"], 3), np.uint8)
