@@ -113,7 +113,7 @@ type Tracker struct {
 	last    packet
 	at      float64
 	count   int     // beats heard so far, from any deck
-	tap     float64 // the tempo tapped on a phone, 0 = none. It counts while no deck is heard
+	tap     float64 // the tempo tapped on a phone, 0 = none
 	tapAt   float64 // when one of its beats fell
 	problem string
 }
@@ -144,14 +144,14 @@ func (t *Tracker) Feed(b []byte) bool {
 	return true
 }
 
-// Tap follows a tempo tapped on a phone while no deck is heard; at is when one of its beats fell. 0 = none.
+// Tap sets the tempo tapped on a phone, for lights that aren't following a deck; at is when one of its beats fell. 0 = none.
 func (t *Tracker) Tap(bpm, at float64) { t.mu.Lock(); t.tap, t.tapAt = bpm, at; t.mu.Unlock() }
 
-// Tapped is the tapped tempo and how many of its beats have passed, ok false when there is none or a deck is heard.
+// Tapped is the tapped tempo and how many of its beats have passed, ok false when there is none.
 func (t *Tracker) Tapped() (bpm, beats float64, ok bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.tap <= 0 || t.playing() {
+	if t.tap <= 0 {
 		return 0, 0, false
 	}
 	return t.tap, t.tapped(), true

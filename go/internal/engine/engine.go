@@ -512,7 +512,7 @@ func (e *Engine) Close() {
 
 // motion is how far patterns move this frame. Normally dt. While the CDJs play and Beat sync is on it follows the beat
 // instead: the tempo sets the speed (normal at 120 BPM) and each beat gives the motion a push. A tapped tempo sets the
-// speed everywhere, without the push and with Beat sync off too.
+// speed of everything that isn't following a CDJ, without the push.
 func (e *Engine) motion(dt float64) float64 {
 	e.Tracker.SetNudge(float64(e.Cfg.BeatNudgeMS) / 1000)
 	e.pace = 1

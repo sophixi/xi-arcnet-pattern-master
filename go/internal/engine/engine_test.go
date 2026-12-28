@@ -78,7 +78,7 @@ func TestOneBadZone(t *testing.T) {
 	}
 }
 
-// A tapped tempo speeds up patterns, colours and timelines everywhere; a deck that's heard takes over.
+// A tapped tempo speeds up patterns, colours and timelines; where Beat sync follows a deck, the deck wins.
 func TestTappedTempo(t *testing.T) {
 	e := bigVenue(t, 1)
 	now := 0.0
@@ -115,6 +115,30 @@ func TestTappedTempo(t *testing.T) {
 	}
 	e.Tracker.Tap(60, 0)
 	expect("60 BPM", 1)
+
+	deck := make([]byte, 96) // a CDJ at 120 BPM
+	copy(deck, "Qspt1WmJOL")
+	deck[0x0a], deck[0x21], deck[0x55], deck[0x5a], deck[0x5b], deck[0x5c] = 0x28, 2, 0x10, 12000>>8, 12000&0xff, 1
+	play := func(seconds float64) (beats, colours float64) {
+		b, c := e.beatClock, e.colourClock
+		for i := range int(seconds * 50) {
+			if i%25 == 0 {
+				e.Tracker.Feed(deck)
+			}
+			now += 0.02
+			e.Tick(0.02)
+		}
+		return e.beatClock - b, e.colourClock - c
+	}
+	if b, c := play(2); math.Abs(b-1) > 1e-6 || math.Abs(c-1) > 1e-6 {
+		t.Fatal("Beat sync is off, so the tap should count:", b, c)
+	}
+	e.Beat.On = true
+	play(1)
+	if b, c := play(2); math.Abs(b-2) > 0.05 || math.Abs(c-1) > 1e-6 {
+		t.Fatal("Beat sync follows the deck, the rest the tap:", b, c)
+	}
+	e.Beat.On = false
 	e.Tracker.Tap(0, 0)
 	expect("tempo off", 2)
 }
