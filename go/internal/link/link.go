@@ -446,8 +446,8 @@ func (l *Link) Busy() string {
 			return "a show is on until " + t.Local().Format("3:04 PM")
 		}
 	}
-	if heard, _, _ := l.eng.Tracker.Heard(); heard {
-		return "a DJ is playing"
+	if l.eng.Tracker.Performing() {
+		return "music is playing"
 	}
 	if at, ok := l.NextCue(); ok && at.Sub(l.cueNow()) < cueSoon {
 		return "a scheduled scene starts at " + at.Local().Format("3:04 PM")
