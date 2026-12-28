@@ -44,6 +44,7 @@ class Pattern:
     offset = 1.0  # how far each row runs behind the last: 0 = all together (patterns whose rows take turns)
     turns = True  # along patterns: False = running sideways or upside down makes no difference (sparkles)
     across = False  # True: an along pattern running from bar to bar: one row, and each cell is a whole bar
+    wall = False  # True: a WallPattern
     gap = (1.0, 1.0)  # a layout's widest empty stretch between lights, across and down, in cells (1 = none)
 
     def __init__(self):
@@ -773,6 +774,112 @@ class Pendulum(Pattern):
 
 
 # ------------------------------------------------------------- colours ------
+class WallPattern(Pattern):
+    """Made for the way the stage's bars hang (Sophi, Dec 27: "patterns that take advantage of how they are laid out"):
+    two rows of bars, side by side, at different heights. render(s, scale) works out every light from where it is:
+
+    s.a   0-1 across the wall (the same for a whole bar)   s.d     0 in the middle, 1 at both sides
+    s.y   0-1 down the wall, the real height               s.p     0-1 down its own bar
+    s.k   which column of bars, of s.n                     s.low   1 in the bottom row of bars, 0 in the top one
+
+    See wall_places in xi_core.py for the array and rows of single lights. `flip` = the look is turned upside down or
+    runs the other way; the engine turns y and p over, patterns that go round or out read s.flip."""
+    wall = True
+
+
+def wall_run(u, tail):
+    """A light with a tail that comes round again when u passes 1; the next one fades in."""
+    return np.maximum(np.exp(-u / tail), np.exp(-(((1 - u) / 0.05) ** 2)))
+
+
+class Chevron(WallPattern):
+    """V shapes running down the wall, the point in the middle."""
+    def render(self, s, scale):
+        return wall_run(np.mod(self.t * 0.45 - s.y + 0.35 * (1 - s.d), 1), 0.2 * scale)
+
+
+class CenterOut(WallPattern):
+    """Whole bars light from the middle out to the sides, or from the sides in."""
+    def render(self, s, scale):
+        return wall_run(np.mod(self.t * 0.5 - 0.7 * (1 - s.d if s.flip else s.d), 1), 0.22 * scale)
+
+
+class CallAndAnswer(WallPattern):
+    """The top row hits twice, then the bottom row answers."""
+    def render(self, s, scale):
+        u = np.mod(self.t * 0.25 - 0.5 * s.low, 1)
+        hit = np.mod(u, 0.25)
+        return np.where(u < 0.5, smoothstep(0, 0.02, hit), 1.0) * np.exp(-np.where(u < 0.5, hit, u - 0.25) / (0.09 * scale))
+
+
+class Pour(WallPattern):
+    """Light runs down a top bar and drops into the one below it, each column at its own moment."""
+    def render(self, s, scale):
+        tail = 0.15 * scale
+        at = np.mod(self.t * 0.32 + hash01(s.k, 1), 1) * (1.15 + 3 * tail) - 0.08 - s.y
+        return np.where(at >= 0, np.exp(-np.abs(at) / tail), np.exp(-((at / 0.03) ** 2)))
+
+
+class Carousel(WallPattern):
+    """Two lights chasing each other round the wall, along the top row and back along the bottom."""
+    def render(self, s, scale):
+        at = np.where(s.low, 2 * s.n - 1 - s.k, s.k) / (2.0 * s.n)
+        return wall_run(np.mod(self.t * 0.4 + 2 * (at if s.flip else -at), 1), 0.2 * scale)
+
+
+class Build(WallPattern):
+    """The whole wall fills up from the bottom over 8 seconds, then drops: for the build before a drop."""
+    def render(self, s, scale):
+        level = np.mod(self.t / 8, 1)
+        behind = level * 1.2 - (0.75 * (1 - s.y) + 0.25 * s.d)
+        lit = smoothstep(0, 0.06, behind) * (0.45 + 0.55 * np.exp(-np.maximum(behind, 0) / (0.2 * scale)))
+        return np.maximum(lit, smoothstep(0.84, 0.94, level)) * (1 - smoothstep(0.97, 1, level))
+
+
+class Scissors(WallPattern):
+    """Two beams across the wall, crossing in the middle, opening and closing."""
+    def render(self, s, scale):
+        lean = np.cos(self.t * 0.7) * (s.a - 0.5)
+        off = np.minimum(np.abs(s.y - 0.5 - lean), np.abs(s.y - 0.5 + lean))
+        return np.exp(-((off / (0.13 * scale)) ** 2))
+
+
+class Pinch(WallPattern):
+    """Light comes in from the top and the bottom, meets between the two rows and goes back out."""
+    def render(self, s, scale):
+        at = np.abs(2 * np.mod(self.t * 0.3 - 0.12 * s.d, 1) - 1)
+        return np.exp(-(((np.abs(2 * s.y - 1) - at) / (0.24 * scale)) ** 2))
+
+
+class Wings(WallPattern):
+    """A band of light that flaps: the sides go up as the middle goes down."""
+    def render(self, s, scale):
+        at = 0.5 + 0.42 * np.sin(self.t * 1.1) * (1 - 2 * s.d)
+        return np.exp(-(((s.y - at) / (0.2 * scale)) ** 2))
+
+
+class Candles(WallPattern):
+    """Every bar glows from the bottom, slowly rising and sinking. Never dark: a steady look for bands."""
+    def render(self, s, scale):
+        h = TAU * hash01(s.k * 2 + s.low, 5)
+        level = (0.5 + 0.16 * np.sin(self.t * 0.6 + h) + 0.08 * np.sin(self.t * 1.7 + 2.3 * h)) * scale
+        return 0.08 + 0.92 * (1 - smoothstep(level - 0.35, level + 0.1, 1 - s.p))
+
+
+class Pillars(WallPattern):
+    """Slow light moving between the middle bars and the outside ones. Never dark: a steady look for bands."""
+    def render(self, s, scale):
+        return 0.2 + 0.8 * (0.5 + 0.5 * np.cos(TAU * (self.t * 0.12 - s.d * 0.5 / scale))) ** 2
+
+
+class Stabs(WallPattern):
+    """Bars picked at random hit hard and fade (flashes on purpose)."""
+    def render(self, s, scale):
+        at = self.t * 2.2
+        k = np.floor(at)
+        return (hash01(s.k * 2 + s.low, k + 40) < 0.4) * np.exp(-(at - k) / (0.25 * scale))
+
+
 def pick_smooth(pal, w, u, wrap):
     """Colours blended into each other: `u` 0-1 along the palette, each colour at the middle of its share."""
     n = len(pal)
@@ -884,4 +991,16 @@ PATTERNS = {
     "Gradient": Gradient,
     "Kaleidoscope": Kaleidoscope,
     "Pendulum": Pendulum,
+    "Chevron": Chevron,
+    "Center Out": CenterOut,
+    "Call and Answer": CallAndAnswer,
+    "Pour": Pour,
+    "Carousel": Carousel,
+    "Build": Build,
+    "Scissors": Scissors,
+    "Pinch": Pinch,
+    "Wings": Wings,
+    "Candles": Candles,
+    "Pillars": Pillars,
+    "Stabs": Stabs,
 }

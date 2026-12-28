@@ -18,6 +18,7 @@ import xi_patterns
 # built on numpy's random numbers: the preview moves the same way but not light for light
 RANDOM = {"Noise", "Fire", "Row Cascade (random)", "Column Rain", "Sparkle", "Static", "Twinkle", "Equalizer",
           "Fireflies", "Lightning"}
+SLOWED = {"Stabs"}  # flashes: the preview plays it at a quarter of the speed
 TIMES = [0.4, 1.7, 5.3]
 RGB = [{"job": j, "pixel": p} for p in range(1, 9) for j in ("red", "green", "blue")]
 
@@ -52,7 +53,7 @@ def frame(kind, look, t):
 def main(path):
     out = {"map": stage(), "patterns": [], "colours": []}
     for name in xi_patterns.PATTERNS:
-        if name in RANDOM:
+        if name in RANDOM | SLOWED:
             continue
         for kind in ("stage", "array", "row"):
             for t in TIMES:
@@ -75,6 +76,13 @@ def main(path):
             for t in TIMES:
                 v = frame("stage", dict(look, pattern=name), t)[..., 0].reshape(-1)
                 out["patterns"].append({"pattern": name, "look": look, "on": "stage", "t": t, "v": v.tolist()})
+    # made for the wall: turned upside down, and mirrored
+    for name, cls in xi_patterns.PATTERNS.items():
+        for look in ({"turn": 180}, {"turn": 200, "mirror": "both", "scale": 1.6}) if cls.wall and name not in SLOWED else ():
+            for kind in ("stage", "row"):
+                for t in TIMES:
+                    v = frame(kind, dict(look, pattern=name), t)[..., 0].reshape(-1)
+                    out["patterns"].append({"pattern": name, "look": look, "on": kind, "t": t, "v": v.tolist()})
     three = {"pattern": "Gradient", "color": "#ff0000", "colors": ["#00ff00", "#0000ff"], "amounts": [1, 3, 2], "color2": "#101010"}
     for by in core.COLOR_BY:
         for blend in ("soft", "hard"):
