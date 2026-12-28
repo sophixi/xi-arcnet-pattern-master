@@ -123,6 +123,13 @@ def main(path):
                 for kind in ("stage", "row"):
                     v = frame(kind, look, 5.7).reshape(-1, 3)[:, ::-1]
                     out["colours"].append({"look": look, "on": kind, "t": 5.7, "rgb": v[::5 if kind == "stage" else 1].tolist()})
+    # a brightness range, over black and over a coloured background
+    for look in ({"low": 0.8}, {"low": 0.5, "high": 0.65}, {"low": 0.4, "color2": "#200840"}, {"low": 1, "colors": ["#00ff00", "#0000ff"]},
+                 {"low": 0.5, "high": 0.9, "colors": ["#00ff00"], "colorBlend": "hard"}, {"low": 0.3, "high": 0.7, "colors": ["#00ff00"], "colorBy": "bars", "colorEvery": 2}):
+        look = dict({"pattern": "Chevron", "color": "#ff2060", "colorBy": "brightness", "colorBlend": "soft", "colorEvery": 0}, **look)
+        for kind in ("stage", "row"):
+            v = frame(kind, look, 5.7).reshape(-1, 3)[:, ::-1]
+            out["colours"].append({"look": look, "on": kind, "t": 5.7, "rgb": v[::5 if kind == "stage" else 1].tolist()})
     with open(path, "w") as f:
         json.dump(out, f, separators=(",", ":"))
     print(f"{len(out['patterns'])} + {len(out['wide'])} venue-wide pattern samples, {len(out['colours'])} colour samples")
