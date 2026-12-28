@@ -64,13 +64,23 @@ func (l *Link) apply(first bool) {
 			pilot.BPM = 120
 		}
 	}
+	if p := s.Playlist; p != nil {
+		pilot.Run, pilot.From, pilot.Once, pilot.Stops = p.Run, p.From, !p.Repeat, []engine.Stop{}
+		pilot.Scenes = nil
+		for _, b := range p.Items {
+			pilot.Scenes = append(pilot.Scenes, b.Scene)
+			pilot.Stops = append(pilot.Stops, engine.Stop{ID: b.ID, Seconds: b.Seconds, Beats: b.Beats})
+		}
+	}
+	was := l.run()
 	e.SetAutopilot(pilot)
+	l.keepBlock()
 	id := l.pilotOn()
 	if id == "" {
 		id = s.SceneID
 	}
 	sc := e.Scene(id)
-	restart := sc != nil && (first || sc.ID != cfg.CurrentScene)
+	restart := sc != nil && (first || sc.ID != cfg.CurrentScene || l.run() != "" && l.run() != was)
 	fade := changeFade
 	if restart {
 		fade = sc.Fade
@@ -125,6 +135,31 @@ func lookOf(v any) config.Look {
 		return look
 	}
 	return config.ParseLook(v)
+}
+
+// run is the playlist's run, "" = none is on.
+func (l *Link) run() string {
+	if a := l.eng.Autopilot; a != nil && a.Stops != nil {
+		return a.Run
+	}
+	return ""
+}
+
+// block is the playlist's block that's on.
+func (l *Link) block() string {
+	if a := l.eng.Autopilot; a != nil && a.Stops != nil {
+		return a.Stops[a.Index].ID
+	}
+	return ""
+}
+
+// keepBlock has the saved state say which block is on, so a restart comes back to it.
+func (l *Link) keepBlock() {
+	if b := l.block(); b != "" && l.state != nil && l.state.Playlist != nil && l.state.Playlist.From != b {
+		p := *l.state.Playlist // replaced whole: the last one may be on its way to the settings file
+		p.From = b
+		l.state.Playlist = &p
+	}
 }
 
 func (l *Link) pilotOn() string {

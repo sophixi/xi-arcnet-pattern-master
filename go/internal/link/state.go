@@ -31,6 +31,7 @@ type State struct {
 	HoldUntil  *string            `json:"holdUntil"`
 	ShowUntil  string             `json:"showUntil,omitempty"` // a show is on until then: don't restart for an update
 	Autopilot  *AutopilotIn       `json:"autopilot"`
+	Playlist   *PlaylistIn        `json:"playlist"` // instead of Autopilot
 	HandedOver bool               `json:"handedOver"`
 	Tempo      *TempoIn           `json:"tempo"`           // tapped on a phone, for lights that aren't following a CDJ
 	Songs      *SongsIn           `json:"songs,omitempty"` // left out by an older XI Booking
@@ -77,6 +78,20 @@ type (
 		BPM    float64  `json:"bpm"`
 		Loops  int      `json:"loops"`
 		Scenes []string `json:"scenes"`
+	}
+	// PlaylistIn is scenes one after another, each for its own time (XI Booking's src/lib/lighting-playlists.ts).
+	PlaylistIn struct {
+		ID     string    `json:"id"`
+		Run    string    `json:"run"`  // a new one for every Play or skip
+		From   string    `json:"from"` // the block it starts at
+		Repeat bool      `json:"repeat"`
+		Items  []BlockIn `json:"items"`
+	}
+	BlockIn struct {
+		ID      string  `json:"id"`
+		Scene   string  `json:"scene"`
+		Seconds float64 `json:"seconds"`
+		Beats   float64 `json:"beats"`
 	}
 	TempoIn struct {
 		BPM         float64 `json:"bpm"`

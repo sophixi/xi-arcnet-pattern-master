@@ -13,7 +13,7 @@ import (
 )
 
 // knows is what this version can do, for XI Booking to say "update the lighting PC first" instead of trying.
-var knows = []string{"timeline", "wide", "lights", "flash", "autopilot", "channels", "handover", "consoles", "tempo", "songs", "songplay"}
+var knows = []string{"timeline", "wide", "lights", "flash", "autopilot", "channels", "handover", "consoles", "tempo", "songs", "songplay", "playlist"}
 
 // XI Booking reads this much and no more (its src/lib/lighting.ts MAX_ZONES and MAX_MEDIA, and the route's MAX_BODY).
 const (
@@ -29,6 +29,7 @@ type status struct {
 	Knows      []string        `json:"knows"`
 	FPS        int             `json:"fps"`
 	SceneID    string          `json:"sceneId"`
+	Playlist   *playlistStatus `json:"playlist"`
 	Blackout   bool            `json:"blackout"`
 	Zones      []zoneStatus    `json:"zones"`
 	Boxes      []boxes.Report  `json:"boxes"`
@@ -62,6 +63,14 @@ type status struct {
 
 	boxIPs []string
 	folder string
+}
+
+// playlistStatus is the block that's on, and for how long: seconds, or beats for a block that counts them.
+type playlistStatus struct {
+	ID    string  `json:"id"`
+	Run   string  `json:"run"`
+	Block string  `json:"block"`
+	Into  float64 `json:"into"`
 }
 
 // consoleStatus is a console that has the stage. IP "" = only the box noticed it, so somebody has to say when it's gone.
@@ -122,6 +131,9 @@ func (l *Link) status() *status {
 		s.Zones = append(s.Zones, zoneStatus{z.ID, z.Name, z.Area, z.Enabled, z.WhiteOnly(),
 			fmt.Sprintf("%d × %d ch (%s)", z.Rows*z.Cols, len(z.Layout), z.Layout), z.IP, z.Rows, z.Cols, name, health,
 			z.Look.Plain(), z.Source, z.Setup()})
+	}
+	if b := l.block(); b != "" && l.state != nil && l.state.Playlist != nil {
+		s.Playlist = &playlistStatus{l.state.Playlist.ID, l.run(), b, math.Round(e.BlockTime()*10) / 10}
 	}
 	for _, c := range l.consoles {
 		s.Consoles = append(s.Consoles, consoleStatus{c.IP, c.Name, c.Boxes, stamp(c.Since)})

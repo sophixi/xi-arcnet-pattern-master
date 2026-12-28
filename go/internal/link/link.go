@@ -108,7 +108,7 @@ type Link struct {
 	channelsOut  bool
 	channelsNext float64
 	channelsSeq  int64
-	pilotScene   string
+	pilotScene   string // the scene Autopilot is on, with the block of a playlist
 
 	serverClock func(mono float64) time.Time // XI Booking's time, nil until it has answered
 	cueCheck    time.Time
@@ -243,8 +243,9 @@ func (l *Link) Tick() {
 	}
 	l.fireCues(l.cueNow())
 	l.followSongs()
-	if on := l.pilotOn(); on != l.pilotScene {
-		l.pilotScene = on
+	if on := l.pilotOn() + l.block(); on != l.pilotScene {
+		l.pilotScene = on // a playlist can have the same scene twice in a row
+		l.keepBlock()
 		l.changed()
 	}
 }
