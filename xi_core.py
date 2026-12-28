@@ -663,12 +663,26 @@ def parse_box(pkt, sender=""):
     }
 
 
-def local_addresses():
-    """This PC's IPv4 addresses, without 127.x. An unplugged port has none on Windows."""
+def address_to(ip):
+    """The address of this PC's own that Windows sends from to reach `ip` ("" = no way there). Nothing is sent."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        return [a for a in dict.fromkeys(socket.gethostbyname_ex(socket.gethostname())[2]) if not a.startswith("127.")]
+        s.connect((ip, ARTNET_PORT))
+        return s.getsockname()[0]
     except OSError:
-        return []
+        return ""
+    finally:
+        s.close()
+
+
+def local_addresses():
+    """This PC's IPv4 addresses, without 127.x. The name lookup can miss one (Dec 28: it listed no 2.x address on a PC
+    whose lights were working), so the one it uses towards the lighting network is asked for as well."""
+    try:
+        got = socket.gethostbyname_ex(socket.gethostname())[2]
+    except OSError:
+        got = []
+    return [a for a in dict.fromkeys([address_to("2.0.0.200"), *got]) if a and not a.startswith("127.")]
 
 
 class NodeWatcher:
@@ -837,6 +851,7 @@ class NodeWatcher:
         fresh = POLL_EVERY * 2 + 1
         return {
             "ip": ip,
+            "from": address_to(ip),  # which of this PC's addresses it sends from: shows a wrong network port
             "health": self.status(ip, now),
             "name": (self.seen.get(ip) or (0, ""))[1][:18],
             "outputs": sorted(fmt_port(a) for (i, a), t in self.out_seen.items() if i == ip and now - t <= fresh),
@@ -2137,6 +2152,7 @@ def core_selftest():
     r = scan([], ["192.168.1.20"])
     assert r["boxes"] == [] and r["onNetwork"] is False, r
     assert scan([], [])["onNetwork"] is None
+    assert rep_box["from"] == address_to("127.0.0.1") == "127.0.0.1" and address_to("not an ip") == ""
     w.close()
     xi_beat.beat_selftest()
     print("core selftest ok")

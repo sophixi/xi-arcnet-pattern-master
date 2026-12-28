@@ -895,7 +895,7 @@ class Link:
             "localUrl": self.local_url,
             "applied": {"version": self.applied_version},
             # Boxes & zones: the changes made so far, and this app's own settings
-            "setupDone": cfg["setup_done"][-100:],
+            "setupDone": cfg["setup_done"],
             "settings": {**{k: cfg[k] for k in core.SETTINGS_FIELDS}, "play": core.play_name(eng.current_entry()),
                          "media_folder": str(cfg["media_folder"])[:200], "booking_url": cfg["booking_url"][:200]},
             "addresses": self.addresses[:8],
