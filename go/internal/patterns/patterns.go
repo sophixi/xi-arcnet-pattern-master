@@ -136,8 +136,8 @@ func mod(a, n float64) float64 {
 	return m
 }
 
-func clip01(x float64) float64       { return min(max(x, 0), 1) }
-func sq(x float64) float64           { return x * x }
+func clip01(x float64) float64 { return min(max(x, 0), 1) }
+func sq(x float64) float64     { return x * x }
 
 // bell is 1 at 0, falling away to both sides over about w.
 func bell(d, w float64) float64 { return math.Exp(-sq(d / w)) }
