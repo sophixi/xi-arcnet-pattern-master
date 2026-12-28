@@ -3,6 +3,8 @@ name: Build Windows EXE
 on:
   push:
     branches: [main]
+    # The lighting PC installs every release, so a change that isn't part of the Python app must not make one.
+    paths-ignore: ["go/**", "**.md", ".github/workflows/**"]
   workflow_dispatch:
 
 permissions:

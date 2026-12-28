@@ -30,6 +30,13 @@ Extra zones: 7 areas of RGB pars and similar are being wired (Dec 2026; one Art-
 | `xi_config.json` | Runtime settings, next to the exe or script. Git-ignored and auto-saved. |
 | `media/` | The user's videos and images. Git-ignored except `.gitkeep`. |
 
+## The Go version (`go/`, started Dec 27)
+
+Sophi asked for the PC app in Go: a background service that starts with the PC, runs many zones, and needs nothing done at the PC. It's built beside the Python app, which stays the one on the venue PC (and the fallback) until Sophi says to switch. Status, stages and how to check it: `go/README.md`.
+
+- **A Python change to patterns, looks, colours or output goes into Go too**, then record the Python app again and run the comparison (go/README.md). Until the switch, Python is right when they differ.
+- `build-exe.yml` ignores `go/**`, `.md` files and the workflows: a push with only those doesn't publish an exe. To publish after changing only a workflow, start it by hand (Actions → Build Windows EXE).
+
 ## Frame pipeline (`Engine.tick(dt)`)
 
 ```
