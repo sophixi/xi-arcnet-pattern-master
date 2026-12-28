@@ -117,6 +117,7 @@ type Link struct {
 	quick       quick
 
 	media       wanted
+	songs       songs
 	extraIPs    []string
 	watched     []string
 	nextWatch   float64
@@ -140,7 +141,7 @@ type Link struct {
 // New comes back where it was when the program stopped.
 func New(eng *engine.Engine, b Boxes, version string) *Link {
 	l := &Link{eng: eng, boxes: b, version: version, now: time.Now, done: make(chan func(), 64), addrs: boxes.Addresses,
-		Mode: Remote, Status: Off, dirty: true, fired: map[string]bool{}, media: newWanted(), lastOK: math.Inf(-1), lastStatus: math.Inf(-1)}
+		Mode: Remote, Status: Off, dirty: true, fired: map[string]bool{}, media: newWanted(), songs: newSongs(eng.Dir), lastOK: math.Inf(-1), lastStatus: math.Inf(-1)}
 	l.server = &web{url: eng.Cfg.BookingURL, version: version}
 	l.Push = NewPush(func(socket, channel string) (string, error) {
 		return l.server.sign(l.token(), socket, channel)
@@ -168,6 +169,9 @@ func (l *Link) start() {
 		l.keep(s)
 		// what someone was holding or looking at, and setting-up steps from before the restart, are over
 		s.Test, s.Aiming, s.Flash, s.Watch = nil, nil, nil, nil
+		if s.Songs != nil {
+			s.Songs.Play = nil // where it was isn't known; the first answer says
+		}
 		l.goneDone = s.ConsoleGone.id() // another console may be there by now
 		l.apply(true)
 		l.tapID = "" // the tempo is right, the beat's place comes with the first answer
@@ -217,6 +221,7 @@ func (l *Link) Tick() {
 		l.sendStatus(t)
 		l.sendChannels(t)
 		l.media.fetch(l, t)
+		l.fetchSongs(t)
 		if t >= l.nextSync {
 			l.sync()
 		}
@@ -237,6 +242,7 @@ func (l *Link) Tick() {
 		l.stepAside()
 	}
 	l.fireCues(l.cueNow())
+	l.followSongs()
 	if on := l.pilotOn() + l.block(); on != l.pilotScene {
 		l.pilotScene = on // a playlist can have the same scene twice in a row
 		l.keepBlock()
@@ -297,6 +303,7 @@ func (l *Link) pairAnswer(a pairAnswer, err error) {
 		l.Status, l.PairCode, l.pairKey = Paired, "", ""
 		l.known, l.applied, l.pushed = "", 0, 0 // another venue's count starts over
 		l.reports, l.nextSync, l.nextStatus = nil, 0, 0
+		l.forgetSongs()
 		l.Message = "Connected to XI Booking."
 		l.changed()
 	case a.State == "expired":
@@ -350,8 +357,14 @@ func (l *Link) sync() {
 		clock := l.eng.Tracker.Clock
 		asked := clock()
 		s, err := l.server.sync(token, known)
-		if err == nil && s.Tempo != nil {
-			s.beatAt = (asked+clock())/2 - s.Tempo.SinceBeatMS/1000 // half the round trip was the answer's way here
+		if err == nil {
+			at := (asked + clock()) / 2 // half the round trip was the answer's way here
+			if s.Tempo != nil {
+				s.beatAt = at - s.Tempo.SinceBeatMS/1000
+			}
+			if s.Songs != nil && s.Songs.Play != nil {
+				s.Songs.Play.at = at - s.Songs.Play.SinceMS/1000
+			}
 		}
 		return func() {
 			l.syncing = false
@@ -447,8 +460,11 @@ func (l *Link) Busy() string {
 			return "a show is on until " + t.Local().Format("3:04 PM")
 		}
 	}
-	if heard, _, _ := l.eng.Tracker.Heard(); heard {
-		return "a DJ is playing"
+	if l.eng.Tracker.Performing() {
+		return "music is playing"
+	}
+	if l.eng.Song != nil {
+		return "a song light show is on"
 	}
 	if at, ok := l.NextCue(); ok && at.Sub(l.cueNow()) < cueSoon {
 		return "a scheduled scene starts at " + at.Local().Format("3:04 PM")

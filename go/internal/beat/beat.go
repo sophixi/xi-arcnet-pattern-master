@@ -1,7 +1,9 @@
-// Package beat hears the DJ booth's beat over Pioneer Pro DJ Link and works out the pulse. It is xi_beat.py in Go.
+// Package beat hears the DJ booth's beat over Pioneer Pro DJ Link and works out the pulse. It is xi_beat.py in Go, plus
+// Ableton Link (ableton.go), which only this version has.
 //
 // CDJs send a packet on UDP port 50001 at the start of every beat: the track's BPM, the pitch fader and the beat's place
-// in the bar (layout from Deep Symmetry's Beat Link). This only listens, so it never joins the DJ network as a player.
+// in the bar (layout from Deep Symmetry's Beat Link). Hearing beats takes only listening;
+// Booth joins the DJ's network, for song light shows.
 package beat
 
 import (
@@ -107,6 +109,7 @@ func parse(b []byte) (packet, bool) {
 // Tracker follows the first deck that plays until it's been silent a while. Clock is in seconds.
 type Tracker struct {
 	Clock func() float64
+	Also  func([]byte) // gets every packet too, nil = nobody
 
 	mu      sync.Mutex
 	nudge   float64 // seconds; more than 0 = lights later
@@ -116,6 +119,8 @@ type Tracker struct {
 	tap     float64 // the tempo tapped on a phone, 0 = none
 	tapAt   float64 // when one of its beats fell
 	problem string
+	ableton ableton
+	onLink  bool // a performer's Ableton is followed, not a deck
 }
 
 // NewTracker starts with nothing heard.
@@ -161,6 +166,19 @@ func (t *Tracker) tapped() float64 { return (t.Clock() - t.nudge - t.tapAt) * t.
 
 func (t *Tracker) playing() bool { return t.count > 0 && t.Clock()-t.at < noBeatAfter }
 
+// link is the Ableton session to follow now, nil = a deck, a tap or nothing. When both play, whoever was first keeps the
+// lights until they stop. A laptop that doesn't say whether it plays never takes them from a deck.
+func (t *Tracker) link() *session {
+	now := t.Clock()
+	s, says := t.ableton.current(now)
+	deck := t.count > 0 && now-t.at < switchAfter
+	t.onLink = says != linkSilent && (!deck || says == linkPlaying && t.onLink)
+	if !t.onLink {
+		return nil
+	}
+	return s
+}
+
 // place is how many beats from the last one heard, and how far through that beat. Nudged later, the lights are still
 // finishing the beat before (-1) when a new one is heard; nudged earlier, they start the next (+1) just before it.
 func (t *Tracker) place() (k, frac float64, ok bool) {
@@ -186,6 +204,13 @@ func (t *Tracker) place() (k, frac float64, ok bool) {
 func (t *Tracker) Phase(bar bool) (float64, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if s := t.link(); s != nil {
+		beats := s.beats(t.Clock() - t.nudge)
+		if bar {
+			beats /= barBeats
+		}
+		return beats - math.Floor(beats), true
+	}
 	k, frac, ok := t.place()
 	if !ok && t.tap > 0 {
 		beats := t.tapped()
@@ -208,19 +233,38 @@ func (t *Tracker) Phase(bar bool) (float64, bool) {
 func (t *Tracker) Beats() (float64, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	k, frac, ok := t.place()
+	whole, frac, ok := 0.0, 0.0, true
+	if s := t.link(); s != nil {
+		beats := s.beats(t.Clock() - t.nudge)
+		whole = math.Floor(beats)
+		frac = beats - whole
+	} else {
+		whole, frac, ok = t.place()
+		whole += float64(t.count - 1)
+	}
 	rest := 1 - frac
-	return float64(t.count-1) + k + 1 - rest*rest*rest, ok
+	return whole + 1 - rest*rest*rest, ok
 }
 
-// Heard says whether a deck is playing, its tempo and which one it is.
+// Heard says whether a deck or Ableton is followed, its tempo and which deck it is, 0 = Ableton.
 func (t *Tracker) Heard() (heard bool, bpm float64, deck int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if s := t.link(); s != nil {
+		return true, math.Round(600e6/s.perBeat) / 10, 0
+	}
 	if !t.playing() {
 		return false, 0, 0
 	}
 	return true, math.Round(t.last.bpm*10) / 10, t.last.device
+}
+
+// Performing says whether music surely plays. A laptop left open with Link on isn't a reason to hold up an update.
+func (t *Tracker) Performing() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, says := t.ableton.current(t.Clock())
+	return says == linkPlaying || t.playing()
 }
 
 // Problem says why the DJ booth can't be heard, "" when it can.
@@ -265,5 +309,8 @@ func (t *Tracker) hear(conn *net.UDPConn, stop <-chan struct{}) {
 			return
 		}
 		t.Feed(buf[:n])
+		if t.Also != nil {
+			t.Also(buf[:n])
+		}
 	}
 }

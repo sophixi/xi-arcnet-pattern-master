@@ -308,13 +308,13 @@ func protect(root string) error {
 
 const rule = "XI Lighting"
 
-// openFirewall lets the light boxes, consoles and CDJs be heard, and phones on the same network open the backup page.
+// openFirewall lets the light boxes, consoles, CDJs and Ableton be heard, and phones on the same network open the backup page.
 func openFirewall() error {
 	exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", "name="+rule).Run()
 	add := func(protocol, ports string) error {
 		return command("netsh", "advfirewall", "firewall", "add", "rule", "name="+rule, "dir=in", "action=allow", "protocol="+protocol, "localport="+ports, "remoteip=localsubnet")
 	}
-	return errors.Join(add("UDP", "6454,50000-50002"), add("TCP", "8787"))
+	return errors.Join(add("UDP", "6454,20808,50000-50002"), add("TCP", "8787"))
 }
 
 func uninstall(root string) error {

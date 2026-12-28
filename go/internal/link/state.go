@@ -33,7 +33,8 @@ type State struct {
 	Autopilot  *AutopilotIn       `json:"autopilot"`
 	Playlist   *PlaylistIn        `json:"playlist"` // instead of Autopilot
 	HandedOver bool               `json:"handedOver"`
-	Tempo      *TempoIn           `json:"tempo"` // tapped on a phone, for lights that aren't following a CDJ
+	Tempo      *TempoIn           `json:"tempo"`           // tapped on a phone, for lights that aren't following a CDJ
+	Songs      *SongsIn           `json:"songs,omitempty"` // left out by an older XI Booking
 	Venue      map[string]any     `json:"venue,omitempty"`
 	Groups     *[]Group           `json:"groups,omitempty"` // left out by an older XI Booking: nothing changes
 	Setup      *Setup             `json:"setup,omitempty"`

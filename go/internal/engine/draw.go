@@ -189,8 +189,9 @@ type picture struct {
 // frame is one job of a tick: zones drawn one after another that may share pictures.
 type frame struct {
 	*Engine
-	dt       float64
-	pictures map[shareKey]*picture
+	dt        float64
+	pictures  map[shareKey]*picture
+	songClock *float64 // while drawing a song's show: the clock its looks run on, instead of the time that has passed
 }
 
 // zone draws one zone and turns it into channel values.
@@ -384,12 +385,13 @@ func (f *frame) output(z *config.Zone, st *zoneState) *img.Image {
 	if l, ok := f.Cfg.AreaLevels[z.Area]; ok {
 		level *= l
 	}
+	pulse := 1.0
 	if f.Beat.In(z.Area) {
 		phase, ok := f.Tracker.Phase(f.Beat.Bar)
-		level *= f.Beat.Level(phase, ok)
+		pulse = f.Beat.Level(phase, ok)
 	}
-	dim(grid, level)
-	return grid
+	dim(grid, level*pulse)
+	return f.withSong(z, st, grid, level) // a song's show has pulses of its own
 }
 
 // layered is everything a look can hold: its timeline, then single lights and their own brightness.
@@ -629,7 +631,10 @@ func (f *frame) pattern(z *config.Zone, st *zoneState, look *config.Look, slot s
 	// lights of one area with a layout and the same pattern share one picture, so it runs across all of them
 	share := shareKey{z.Area, slot, d.rows, d.cols, look.Pattern, look.Speed, look.Scale, look.Turn, look.Reverse, look.Offset, d.across, false}
 	if wide {
-		share.area, share.slot, share.bends = "", "", true
+		share.bends = true
+		if f.songClock == nil {
+			share.area, share.slot = "", ""
+		}
 	}
 	var pic *picture
 	if key.m != nil {
@@ -638,18 +643,23 @@ func (f *frame) pattern(z *config.Zone, st *zoneState, look *config.Look, slot s
 	if pic == nil {
 		start := func() (*source, error) {
 			s := &source{}
-			if kind.New != nil {
+			if f.songClock != nil {
+				s.draw = kind.Seeded()
+			} else if kind.New != nil {
 				s.draw = kind.New()
 			}
 			return s, nil
 		}
 		var s *source
-		if wide {
+		if wide && f.songClock == nil {
 			s = f.wideSource(share, start)
 		} else {
 			s, _ = st.source(slot, "pattern "+look.Pattern, start)
 		}
 		s.t += dt * look.Speed
+		if f.songClock != nil {
+			s.t = *f.songClock * look.Speed
+		}
 		pic = &picture{t: s.t}
 		if kind.Wall == nil {
 			pic.v = f.drawPattern(st, s, kind, d, look, key.m != nil)
@@ -669,6 +679,9 @@ func (f *frame) pattern(z *config.Zone, st *zoneState, look *config.Look, slot s
 		clock := f.colourClock
 		if inBeat {
 			clock = f.beatClock
+		}
+		if f.songClock != nil {
+			clock = *f.songClock
 		}
 		paint = patterns.NewPaint(pal, look.Amounts, toRGB(look.Color2), look.ColorBy, look.ColorEvery, look.ColorBlend != "hard",
 			look.Low, look.High, clock)

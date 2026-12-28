@@ -88,6 +88,8 @@ func (silent) pair(string) (pairAnswer, error)             { return pairAnswer{}
 func (silent) sync(string, string) (*State, error)         { return nil, errOffline }
 func (silent) post(string, any) error                      { return errOffline }
 func (silent) media(string, string) ([]byte, error)        { return nil, errOffline }
+func (silent) songs(string) ([]byte, error)                { return nil, errOffline }
+func (silent) song(string, string) ([]byte, error)         { return nil, errOffline }
 func (silent) sign(string, string, string) (string, error) { return "", errOffline }
 func (silent) clock() (a, b time.Time)                     { return }
 
