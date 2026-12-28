@@ -108,6 +108,15 @@ DEFAULT_ZONE = {
     "source": "",                # "booking": made from an XI Booking group (it adds, changes and removes it)
 }
 
+# What XI Booking may change from a phone (Lighting → Boxes & zones, Dec 28). The rest of a zone (id, look, source,
+# channels, spots) and of the settings (this PC's key, folders, scenes) never comes from there.
+ZONE_SETUP_FIELDS = ["name", "area", "enabled", "ip", "net", "subnet", "universe", "start_channel", "cols", "rows", "layout",
+                     "row_per_universe", "serpentine", "flip_x", "flip_y", "brightness", "region"]
+SETTINGS_FIELDS = ["bind_ip", "fps", "brightness", "contrast", "grayscale", "hue", "tint", "gamma", "pattern_speed",
+                   "pattern_scale", "pan_speed", "pan_dir", "fit", "canvas_w", "canvas_h", "beat_motion", "beat_nudge_ms",
+                   "start_with_windows", "auto_update", "update_hour"]
+SETUP_DONE_KEPT = 300
+
 DEFAULT_CONFIG = {
     "bind_ip": "",               # local NIC to send from ("" = OS default)
     "config_version": CONFIG_VERSION,
@@ -140,6 +149,7 @@ DEFAULT_CONFIG = {
     "booking_token": "",         # this PC's key after pairing (blank = not connected)
     "link_cache": {},            # the last state XI Booking sent, so a restart offline comes back the same
     "link_claim": 0,             # the last "Take back control" seen
+    "setup_done": [],            # ids of the zone and settings changes from XI Booking already made here (newest last)
     "scenes_sent": False,        # local scenes offered to XI Booking once after pairing
     "beat_motion": True,         # while the CDJs are playing, patterns move with the beat (tempo + a push on each beat)
     "beat_nudge_ms": 0,          # beat sync: move the pulse later (+) or earlier (-) to line up with the room
@@ -442,6 +452,8 @@ def normalize_config(c):
     out["link_cache"] = out["link_cache"] if isinstance(out["link_cache"], dict) else {}
     out["link_claim"] = int(out["link_claim"] or 0)
     out["scenes_sent"] = bool(out["scenes_sent"])
+    done = out["setup_done"] if isinstance(out["setup_done"], list) else []
+    out["setup_done"] = [str(x)[:60] for x in done][-SETUP_DONE_KEPT:]
     ip = str(out.get("local_ip") or "").strip()
     out["local_ip"] = ip if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ip) else ""
     out["beat_motion"] = out.get("beat_motion") is not False
@@ -516,6 +528,20 @@ def save_config(cfg, path):
 def port_address(net, subnet, universe):
     """15-bit Art-Net port address: Net(7) | Sub-Net(4) | Universe(4)."""
     return ((net & 0x7F) << 8) | ((subnet & 0x0F) << 4) | (universe & 0x0F)
+
+
+def usable_ip(ip):
+    """A full IPv4 address (inet_aton alone also takes "2.200")."""
+    return bool(re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ip)) and all(int(n) <= 255 for n in ip.split("."))
+
+
+def usable_zone_id(zid):
+    return isinstance(zid, str) and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,40}", zid))
+
+
+def play_name(entry):
+    """A playlist entry as XI Booking names it: "pattern:Noise" or a file's name."""
+    return entry if entry.startswith(PATTERN_PREFIX) else os.path.basename(entry)
 
 
 def split_port(addr):
@@ -1274,6 +1300,7 @@ class Engine:
         # {"zone", "id", "start", "until", "light", "channel"}: Lights → Test on XI Booking. light None = each in turn
         # (Test); light k = blink light k (Find and check, Dec 17); light k + channel c = only that channel at full.
         self.remote_test = None
+        self.extra_ips = []       # boxes saved in XI Booking with no zone on them yet: polled for health too
         self.remote_aim = None    # {"zone", "light", "pan", "tilt", "until"}: the aim pad on XI Booking
         self.relay_state = {}     # zone id -> last on/off, so "keep" holds it
         self.sweep_t = {}         # zone id -> seconds into a sweep between spots
@@ -1354,6 +1381,8 @@ class Engine:
         now = self.clock()
         if not rt or rt["zone"] != z["id"] or now >= rt["until"]:
             return None
+        if not z["channels"]:  # a zone made by hand: the same rows-then-columns test as this app's Test this zone
+            return test_grid(z["rows"], z["cols"], now - rt["start"])[0]
         n = zone_lights(z)
         s = channel_sections(z["channels"])
         grid = np.zeros((1, z["cols"], 3), np.uint8)
@@ -1414,6 +1443,9 @@ class Engine:
     def step(self, d):
         if self.playlist:
             self.load(self.index + d)
+
+    def current_entry(self):
+        return self.playlist[self.index] if self.playlist else ""
 
     def current_name(self):
         if self.test_mode:
@@ -1588,6 +1620,10 @@ class Engine:
     def zone_ips(self):
         return sorted({z["ip"] for z in self.cfg["zones"] if z["enabled"] and not zone_problems(z)})
 
+    def poll_ips(self):
+        """Every box to ask "are you there?": the ones zones use, then the ones saved in XI Booking."""
+        return list(dict.fromkeys(self.zone_ips() + self.extra_ips))
+
     # frame
     def lut(self):
         key = self.cfg["gamma"]
@@ -1635,7 +1671,7 @@ class Engine:
                 continue
             i = len(self.zone_grids)
             step = 0.0 if self.paused else dt
-            remote = self.test_grid_for(z) if z["channels"] else None
+            remote = self.test_grid_for(z)
             aiming = bool(self.remote_aim and self.remote_aim["zone"] == z["id"] and self.clock() < self.remote_aim["until"])
             if self.test_mode or self.test_zone == i:
                 grid, self.test_label = test_grid(z["rows"], z["cols"], self.test_t)
@@ -1699,7 +1735,7 @@ class Engine:
             self.net.send(ip, addr, bytes(buf[:used]))
         self.net.end_frame()
         self.packets_last_frame = len(buffers)
-        self.nodes.tick(self.zone_ips())
+        self.nodes.tick(self.poll_ips())
 
     def preview_canvas(self):
         """Canvas as shown in the source preview (tinted when colour is in use)."""

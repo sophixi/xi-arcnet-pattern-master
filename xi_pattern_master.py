@@ -87,6 +87,7 @@ class App:
         self.engine.listen_for_beats()
         self.link = xi_link.Link(self.cfg, self.engine, app_version=xi_update.BUILD_SHA[:12])
         self.link.on_change = self.on_link_change
+        self.link.on_setup = self.on_link_setup
         # the local backup page on the staff Wi-Fi (Dec 18): reads a snapshot the Tk thread refreshes
         self._local_snap = self.link.local_snapshot()
         self.local = xi_local.LocalServer(lambda: self._local_snap)
@@ -614,14 +615,7 @@ class App:
             return
         self.cfg.clear()
         self.cfg.update(new)
-        for k in self.sv:
-            self.sv[k].set(str(self.cfg[k]))
-        for k, v in self.vars.items():
-            v.set(self.cfg[k])
-        self.v_dir.set(self.cfg["pan_dir"])
-        self.v_fit.set(self.cfg["fit"])
-        self.v_gray.set(self.cfg["grayscale"])
-        self.v_fps.set(f"{self.cfg['fps']} fps")
+        self.show_settings()
         self.sel = 0 if self.cfg["zones"] else -1
         self.engine.rescan()
         self.refresh_playlist()
@@ -892,6 +886,35 @@ class App:
         self.refresh_areas()
         self.refresh_scenes()
         self.schedule_save()
+
+    def on_link_setup(self):
+        """Zones or settings changed from a phone (Boxes & zones): show the new values on every tab."""
+        zones = self.cfg["zones"]
+        ids = [z["id"] for z in zones]
+        self.sel = ids.index(self._form_zone) if self._form_zone in ids else min(self.sel, len(ids) - 1)
+        self.refresh_zone_list()
+        self.load_zone_form()
+        self._area_keys = None
+        self.refresh_areas()
+        self.show_settings()
+        self.v_startup.set(self.cfg["start_with_windows"])
+        self.v_nudge.set(self.cfg["beat_nudge_ms"])
+        self.v_beat_motion.set(self.cfg["beat_motion"])
+        self.v_auto.set(self.cfg["auto_update"])
+        self.v_uhour.set(f"{self.cfg['update_hour']:02d}:00")
+        apply_startup(self.cfg["start_with_windows"])
+        self.schedule_save()
+
+    def show_settings(self):
+        """The Adjust and Settings tabs' values, from the settings."""
+        for k in self.sv:
+            self.sv[k].set(str(self.cfg[k]))
+        for k, v in self.vars.items():
+            v.set(self.cfg[k])
+        self.v_dir.set(self.cfg["pan_dir"])
+        self.v_fit.set(self.cfg["fit"])
+        self.v_gray.set(self.cfg["grayscale"])
+        self.v_fps.set(f"{self.cfg['fps']} fps")
 
     def refresh_link_ui(self):
         lk = self.link

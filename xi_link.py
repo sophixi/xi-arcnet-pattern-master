@@ -7,6 +7,8 @@ Lighting → Setup; the PC then gets its own key (kept in xi_config.json as book
 Once paired the PC only ever calls out (nothing is opened at the venue):
   GET  /api/public/lighting/device?v=<version>   what should be playing (scenes, live changes, dimmers, cues)
   POST /api/public/lighting/device                {"status": …} its zones and box health, or {"cueFired": id}
+                                                  (or {"localChange"}, {"applied"}); its status also lists the zone and
+                                                  settings changes from Boxes & zones it has made
   GET  /api/public/lighting/media?file=<name>     a picture uploaded on Lighting → Live, saved into the media folder
 
 Remote mode applies what XI Booking says. Any change made on this PC switches to Local mode, and XI Booking's
@@ -50,6 +52,7 @@ DOWNLOAD_TIMEOUT = 120.0
 DOWNLOAD_RETRY = 60.0
 SAFE_FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
 STATUS_EVERY = 30.0
+ADDRESSES_EVERY = 30.0    # how often this PC's own network addresses are looked up, for XI Booking
 RETRY_AFTER_ERROR = 15.0
 MAX_REPORT_TRIES = 20     # XI Booking answered with an error this often: give that report up
 MAX_REPORTS = 50
@@ -109,6 +112,9 @@ class Link:
         self._cue_check = now()        # cues before start-up never fire late
         self._cue_mono = self.mono()
         self.on_change = None          # app hook: refresh screens after XI Booking changed something
+        self.on_setup = None           # app hook: XI Booking changed zones or settings (in local mode too)
+        self.addresses = []            # this PC's IPv4 addresses (looked up off the main thread)
+        self._addresses_next = -1e9
         self._want = {}                # file name -> sha256 still to download into the media folder
         self._retry_at = {}            # file name -> time a failed download is tried again
         self._sha_cache = {}           # path -> (mtime, size, sha256)
@@ -352,6 +358,9 @@ class Link:
                 self._start_sync(from_push=True)
         self._run_scan()
         t = self.mono()
+        if self.state == "paired" and t >= self._addresses_next:
+            self._addresses_next = t + ADDRESSES_EVERY
+            threading.Thread(target=self._look_up_addresses, daemon=True).start()
         if not self._busy:
             if self.state == "pairing" and not self._pair_key and t >= self._pair_next:
                 self.start_pairing()  # no answer the last time
@@ -380,12 +389,18 @@ class Link:
         """Find boxes: once per request, in local mode too (it only asks who's there, the lights don't change)."""
         if self.scan_request and self.scan_request != self._scan_started:
             self._scan_started = self.scan_request
-            self.engine.nodes.start_scan(self.scan_request, self.engine.zone_ips())
+            self.engine.nodes.start_scan(self.scan_request, self.engine.poll_ips())
         done = self.engine.nodes.scan_tick()
         if done:
             self.scan_result = {**done, "at": _iso_now()}
             self._status_dirty = True
             self._next_status = 0  # someone is waiting for the answer
+
+    def _look_up_addresses(self):
+        got = core.local_addresses()
+        if got != self.addresses:
+            self.addresses = got
+            self._status_dirty = True
 
     def _last_status_at(self):
         return getattr(self, "_status_at", 0.0)
@@ -513,6 +528,8 @@ class Link:
                                                "looks": s.get("looks", {}), "beat": s.get("beat")}) for s in p.get("scenes", [])]
         if "groups" in p:
             self.apply_groups(p.get("groups") or [])
+        if isinstance(p.get("setup"), dict):
+            self.apply_zone_setup(p["setup"])
         self.apply_setup(p)
         claim = int(p.get("claim", 0) or 0)
         if claim > cfg["link_claim"]:
@@ -591,6 +608,61 @@ class Link:
             cfg["zones"] = zones
             eng.test_zone = None
             self._status_dirty = True
+
+    def apply_zone_setup(self, setup):
+        """Boxes & zones on a phone (Dec 28). This PC keeps the zones and settings; XI Booking sends changes, each with
+        its own id, and drops them once the status report lists the id as done. Made once each, in order, in local mode
+        too, only the fields that were changed, so a change made here at the same time isn't undone."""
+        cfg, eng = self.cfg, self.engine
+        ips = setup.get("boxes")
+        eng.extra_ips = [ip for ip in ips if isinstance(ip, str) and core.usable_ip(ip)][:32] if isinstance(ips, list) else []
+        made = False
+        for e in setup.get("edits") if isinstance(setup.get("edits"), list) else []:
+            eid = str(e.get("id") or "")[:60] if isinstance(e, dict) else ""
+            if not eid or eid in cfg["setup_done"]:
+                continue
+            try:
+                self._make_edit(e)
+            except (TypeError, ValueError, KeyError, AttributeError, OverflowError) as err:
+                print(f"change {eid} from XI Booking skipped: {err}")  # never tried again: it can't get better
+            cfg["setup_done"] = (cfg["setup_done"] + [eid])[-core.SETUP_DONE_KEPT:]
+            made = True
+        if made:
+            eng.test_zone = None  # the test follows a line in the list, and the lines may have moved
+            self._status_dirty = True
+            self._next_status = 0  # someone is watching the phone for it
+            if self.on_setup:
+                self.on_setup()
+
+    def _make_edit(self, e):
+        cfg, eng = self.cfg, self.engine
+        zones, kind = cfg["zones"], e.get("kind")
+        fields = e.get("fields") if isinstance(e.get("fields"), dict) else {}
+        at = next((i for i, z in enumerate(zones) if z["id"] == e.get("zone")), None)
+        if at is not None and zones[at]["source"] == "booking" and kind in ("zone", "remove"):
+            return  # lights from XI Booking's Lights page are changed there
+        if kind == "zone":
+            fields = {k: v for k, v in fields.items() if k in core.ZONE_SETUP_FIELDS}
+            if at is not None:
+                zones[at] = core.normalize_zone({**zones[at], **fields})
+            elif e.get("new") is True and core.usable_zone_id(e.get("zone")):
+                z = core.normalize_zone({**core.DEFAULT_ZONE, **fields, "id": e["zone"]})
+                after = next((i for i, x in enumerate(zones) if x["id"] == e.get("after")), len(zones) - 1)
+                zones.insert(after + 1, z)
+        elif kind == "remove" and at is not None:
+            eng.forget_zone(zones.pop(at)["id"])
+        elif kind == "order":
+            want = {zid: i for i, zid in enumerate(e.get("zones") or [])}
+            zones.sort(key=lambda z: want.get(z["id"], len(want)))  # ones it didn't know about stay at the end
+        elif kind == "settings":
+            fields = {k: v for k, v in fields.items() if k in core.SETTINGS_FIELDS or k == "play"}
+            play = fields.pop("play", None)
+            new = core.normalize_config({**cfg, **fields, "zones": []})
+            cfg.update({k: new[k] for k in fields})
+            if play is not None:
+                i = next((i for i, p in enumerate(eng.playlist) if core.play_name(p) == play), None)
+                if i is not None:
+                    eng.load(i)
 
     def apply_setup(self, p):
         """Lights → Test and the aim pad work in local mode too: they're for setting up, not the show."""
@@ -803,6 +875,8 @@ class Link:
                 "universes": core.fmt_port(u[0]) + (f" to {core.fmt_port(u[-1])}" if len(u) > 1 else ""),
                 "box": eng.nodes.status(z["ip"]) if z["enabled"] else "unknown",
                 "look": z["look"],
+                "source": z["source"],
+                "setup": {k: z[k] for k in core.ZONE_SETUP_FIELDS},
             })
         out = {
             "mode": self.mode,
@@ -812,7 +886,7 @@ class Link:
             "blackout": bool(eng.blackout),
             "zones": zones,
             # each box once: health, its own name, the universes its outputs are set to, two senders (Dec 17)
-            "boxes": [eng.nodes.box_report(ip) for ip in dict.fromkeys(z["ip"] for z in cfg["zones"] if z["enabled"] and z["ip"])][:32],
+            "boxes": [eng.nodes.box_report(ip) for ip in dict.fromkeys([z["ip"] for z in cfg["zones"] if z["enabled"] and z["ip"]] + eng.extra_ips)][:32],
             "media": [os.path.basename(p) for p in core.scan_media(eng.media_dir())][:300],
             "beat": eng.beat_tracker.status(),
             "update": {"checkId": cfg.get("update_check_done", ""), "message": self.update_message[:200],
@@ -820,6 +894,11 @@ class Link:
             "push": self.push.status(),
             "localUrl": self.local_url,
             "applied": {"version": self.applied_version},
+            # Boxes & zones: the changes made so far, and this app's own settings
+            "setupDone": cfg["setup_done"][-100:],
+            "settings": {**{k: cfg[k] for k in core.SETTINGS_FIELDS}, "play": core.play_name(eng.current_entry()),
+                         "media_folder": str(cfg["media_folder"])[:200], "booking_url": cfg["booking_url"][:200]},
+            "addresses": self.addresses[:8],
         }
         if self.scan_result:
             out["scan"] = self.scan_result
@@ -1122,4 +1201,72 @@ def link_selftest():
     assert not link3._handle("sync", dict(payload, version="40.1"), None) and cfg["link_cache"] == {}
     assert core.is_strobe(core.normalize_look({"mode": "pattern", "pattern": "Theater Chase", "speed": 2}))
     assert not core.is_strobe(core.normalize_look({"mode": "pattern", "pattern": "Theater Chase"}))
+    setup_selftest()
     print("link selftest ok")
+
+
+def setup_selftest():
+    """Boxes & zones on a phone: each change made once, only what was sent, in local mode too, and reported back."""
+    import tempfile
+    d = tempfile.mkdtemp()
+    cfg = core.normalize_config({"media_folder": d, "zones": [
+        dict(core.DEFAULT_ZONE, name="Main Array", ip="127.0.0.1", subnet=3, cols=35, rows=12, layout="L", row_per_universe=True, id="arr"),
+        dict(core.DEFAULT_ZONE, name="Bar pars", area="Bar", ip="127.0.0.1", cols=6, layout="DRGB", id="bar"),
+        dict(core.DEFAULT_ZONE, name="From Lights", ip="127.0.0.1", id="g1", source="booking", channels=[{"job": "red"}]),
+    ]})
+    eng = core.Engine(cfg, d)
+    eng.nodes.close()
+    link = Link(cfg, eng)
+    calls = []
+    link.on_setup = lambda: calls.append(1)
+    link.mode = "local"
+    main = json.dumps(cfg["zones"][0])
+    ids = lambda: [z["id"] for z in cfg["zones"]]
+
+    def send(*edits, **more):
+        link.apply_zone_setup({"edits": list(edits), **more})
+    # adding: right after the zone it was copied from, unsafe fields dropped, out-of-range numbers brought in
+    add = {"id": "e1", "kind": "zone", "zone": "stage", "new": True, "after": "arr", "fields": {
+        "name": "Stage", "area": "Stage", "ip": "2.0.0.50", "net": 1, "subnet": 2, "universe": 99, "layout": "drgbw", "cols": 4,
+        "region": [0.5, 0, 0.9, 1], "source": "booking", "look": {"mode": "off"}, "id": "arr"}}
+    send(add, boxes=["2.0.0.60", "2.200", 7])
+    st = cfg["zones"][1]
+    assert ids() == ["arr", "stage", "bar", "g1"] and st["universe"] == 15 and st["layout"] == "DRGBW" and st["source"] == ""
+    assert st["region"] == [0.5, 0, 0.5, 1] and st["look"]["mode"] == "follow" and eng.poll_ips() == ["127.0.0.1", "2.0.0.50", "2.0.0.60"]
+    assert json.dumps(cfg["zones"][0]) == main and link.mode == "local", "nothing else moved"
+    # the same change again (every sync carries it until it's reported) does nothing, also after someone edits here
+    st["name"] = "Changed on the PC"
+    send(add)
+    assert len(cfg["zones"]) == 4 and cfg["zones"][1]["name"] == "Changed on the PC" and len(calls) == 1
+    # only the fields sent change; a zone's look stays; a zone deleted here meanwhile isn't made again
+    eng.set_look(1, {"mode": "solid", "color": "#ff0000"})
+    send({"id": "e2", "kind": "zone", "zone": "stage", "fields": {"universe": 3, "enabled": False}},
+         {"id": "e3", "kind": "zone", "zone": "gone", "fields": {"universe": 3}},
+         {"id": "e4", "kind": "zone", "zone": "g1", "fields": {"ip": "9.9.9.9"}}, {"id": "e5", "kind": "remove", "zone": "g1"},
+         {"id": "e6", "kind": "zone", "zone": "bar", "fields": {"cols": "many"}}, "junk", {"kind": "remove", "zone": "arr"})
+    st = cfg["zones"][1]
+    assert (st["name"], st["universe"], st["enabled"], st["look"]["color"]) == ("Changed on the PC", 3, False, "#ff0000")
+    assert ids() == ["arr", "stage", "bar", "g1"] and cfg["zones"][3]["ip"] == "127.0.0.1" and cfg["zones"][2]["cols"] == 6
+    send({"id": "e7", "kind": "order", "zones": ["bar", "arr"]}, {"id": "e8", "kind": "remove", "zone": "stage"},
+         {"id": "e9", "kind": "order", "zones": [["x"]]})
+    assert ids() == ["bar", "arr", "g1"] and json.dumps(cfg["zones"][1]) == main
+    # settings: only the listed ones, kept in range
+    cfg["booking_token"] = "t" * 40
+    send({"id": "s1", "kind": "settings", "fields": {"gamma": 9, "fps": 31, "pan_dir": "up", "bind_ip": "2.0.0.10", "booking_token": "x",
+                                                     "media_folder": "/", "play": "pattern:Plasma"}})
+    assert (cfg["gamma"], cfg["fps"], cfg["pan_dir"], cfg["bind_ip"]) == (4.0, 30, "up", "2.0.0.10")
+    assert cfg["booking_token"] == "t" * 40 and cfg["media_folder"] == d and eng.current_entry() == "pattern:Plasma"
+    # the report: what was done, and every field to show on the phone
+    rep = json.loads(json.dumps(link.status()))
+    assert rep["setupDone"] == ["e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8", "e9", "s1"] and rep["settings"]["play"] == "pattern:Plasma"
+    assert set(rep["zones"][1]["setup"]) == set(core.ZONE_SETUP_FIELDS) and rep["zones"][1]["setup"]["row_per_universe"] is True
+    assert "2.0.0.60" not in [b["ip"] for b in rep["boxes"]] and "booking_token" not in rep["settings"]
+    # what was done is kept with the zones, so a restart doesn't make a change twice
+    assert core.normalize_config(json.loads(json.dumps(cfg)))["setup_done"] == rep["setupDone"]
+    # Test from the phone lights a zone made here with the rows-then-columns check
+    eng.net.send = lambda *a: None
+    eng.clock = lambda: 100.0
+    link.apply_setup({"test": {"zone": "bar", "id": "t1", "secondsLeft": 20}})
+    eng.tick(0.02)
+    assert eng.zone_grids[0][0].max(axis=1).tolist() == [255, 90, 90, 90, 90, 90]
+    eng.net.sock.close()
