@@ -587,6 +587,7 @@ class Link:
                     "cols": int(g.get("count", 1)) * core.channel_sections(core.normalize_channels(g.get("channels") or [])),
                     "rows": 1,
                     "flip_x": bool(g.get("reverse")), "channels": g.get("channels") or [], "spots": g.get("spots") or {},
+                    "map": g.get("map"),
                 }
             except (TypeError, ValueError):
                 continue

@@ -38,6 +38,7 @@ def from_both_ends(render_up, H, W):
 
 class Pattern:
     grid = False  # True: render(rows, cols); False: render(H, W)
+    upright = False  # True: the lights hang on a wall, so "up" is up (Fire, Equalizer); False: the ceiling array
 
     def __init__(self):
         # float64 on purpose: with a plain Python float numpy does the maths in 32 bits, and after a pattern has run
@@ -278,7 +279,7 @@ class Fire(Pattern):
         return cv2.remap(g, x, np.mod(y, g.shape[0]).astype(np.float32), cv2.INTER_CUBIC, borderMode=cv2.BORDER_WRAP)
 
     def render(self, H, W, scale):
-        if W > H > 8:  # a wide zone of several rows (the main array)
+        if W > H > 8 and not self.upright:  # a wide zone of several rows (the main array)
             return from_both_ends(lambda h, w: self._render_up(h, w, scale), H, W)
         return self._render_up(H, W, scale)
 
@@ -452,7 +453,7 @@ class Equalizer(Pattern):
         self.noise = Noise()
 
     def render(self, rows, cols, scale):
-        if cols > rows > 1:
+        if cols > rows > 1 and not self.upright:
             # peak 0.9: the two halves of a bar never quite meet, so it reads as a meter, not a lit row
             return from_both_ends(lambda h, w: self._render_up(h, w, scale, 0.9), rows, cols)
         return self._render_up(rows, cols, scale)

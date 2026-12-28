@@ -104,6 +104,7 @@ DEFAULT_ZONE = {
     "area": "",                  # e.g. "Bar": groups zones on the Areas tab and in XI Booking
     "look": DEFAULT_LOOK,
     "channels": [],              # XI Booking light groups: [{"job", "value"}] per light (replaces layout)
+    "map": None,                 # where each pixel really hangs, from XI Booking: {"rows", "cols", "xy": [[x, y]]}, 0-1
     "spots": {},                 # moving heads: spot name -> [[pan, tilt] per light], 0-1
     "source": "",                # "booking": made from an XI Booking group (it adds, changes and removes it)
 }
@@ -219,6 +220,8 @@ def normalize_look(look):
 
 
 MAX_SECTIONS = 128
+MAX_MAP_CELLS = 64
+MAP_DETAIL = 2  # soft patterns, pictures and video are drawn this much finer than a layout's grid
 
 
 def normalize_channels(chs):
@@ -248,6 +251,28 @@ def channel_sections(channels):
 def zone_lights(z):
     """Lights in a zone made from XI Booking's lights: the zone is lights x sections pixels wide."""
     return max(1, z["cols"] // channel_sections(z["channels"])) if z.get("channels") else z["cols"]
+
+
+def normalize_map(m, pixels):
+    """Where the lights hang (XI Booking's Lights → Layout; src/lib/lighting-layout.ts works it out for a whole area).
+    `rows` x `cols` is the grid patterns are drawn on, `xy` each pixel's place on it: 0-1 across and down. Lights of
+    one area share the grid, so a pattern runs across all of them. None = no layout: one pixel after another."""
+    if not isinstance(m, dict) or not isinstance(m.get("xy"), list) or len(m["xy"]) != pixels:
+        return None
+    try:
+        return {"rows": int(clamp(int(m["rows"]), 1, MAX_MAP_CELLS)), "cols": int(clamp(int(m["cols"]), 1, MAX_MAP_CELLS)),
+                "xy": [[clamp(float(x), 0.0, 1.0), clamp(float(y), 0.0, 1.0)] for x, y in m["xy"]]}
+    except (TypeError, ValueError, KeyError, OverflowError):
+        return None
+
+
+def map_sample(grid, m):
+    """The colour of each pixel of a zone with a layout: 1 x pixels x 3, the nearest cell of `grid`."""
+    rows, cols = grid.shape[:2]
+    xy = np.asarray(m["xy"], np.float64)
+    c = np.floor(xy[:, 0] * (cols - 1) + 0.5).astype(int)
+    r = np.floor(xy[:, 1] * (rows - 1) + 0.5).astype(int)
+    return np.ascontiguousarray(grid[r, c])[None, ...]
 
 
 def normalize_spots(spots):
@@ -390,6 +415,7 @@ def normalize_zone(z):
     if out["channels"]:
         out["layout"] = "".join(JOB_LETTER.get(c["job"], "0") for c in out["channels"])
         out["rows"], out["row_per_universe"], out["serpentine"], out["flip_y"] = 1, False, False, False
+    out["map"] = normalize_map(out["map"], out["cols"]) if out["channels"] else None
     return out
 
 
@@ -1305,6 +1331,7 @@ class Engine:
         self.adjusted = self.canvas
         self._lut = None
         self.test_zone = None     # index: "Test this zone" lights only that zone with the test grid
+        self.area_frames = {}     # this frame's pattern pictures, shared by an area's lights with a layout
         self.zone_src = {}        # (zone id, slot) -> (key, pattern or media source)
         self.fades = {}           # zone id -> {"from": look, "t": seconds done, "dur": seconds}
         self.bad_media = {}       # path -> when to try a missing or broken file again (monotonic seconds)
@@ -1481,12 +1508,17 @@ class Engine:
         return src
 
     def render_look(self, z, look, slot, dt):
-        """rows x cols x 3 BGR for one look of one zone (before trims and dimmers)."""
+        """rows x cols x 3 BGR for one look of one zone (before trims and dimmers). A zone with a layout draws the
+        look on its area's grid, then each pixel takes the colour where it hangs."""
         rows, cols = z["rows"], z["cols"]
         mode = look["mode"]
+        place = z.get("map") if mode in ("follow", "pattern", "draw", "media") else None
+        if place:
+            k = 1 if mode == "draw" or (mode == "pattern" and xi_patterns.PATTERNS[look["pattern"]].grid) else MAP_DETAIL
+            rows, cols = (1 if place["rows"] == 1 else place["rows"] * k), (1 if place["cols"] == 1 else place["cols"] * k)
         color_zone = not is_white_only(z["layout"])
         if mode == "follow":
-            grid = sample_zone(self.adjusted, z)
+            grid = sample_zone(self.adjusted, dict(z, rows=rows, cols=cols))
             if self.cfg["tint"] > 0 and color_zone:
                 grid = colorize(grid, self.cfg["hue"], self.cfg["tint"])
         elif mode == "off":
@@ -1496,14 +1528,22 @@ class Engine:
             grid = np.empty((rows, cols, 3), np.uint8)
             grid[:] = c
         elif mode == "pattern":
-            p = self._zone_source(z["id"], slot, ("pattern", look["pattern"]),
-                                  lambda: xi_patterns.PATTERNS[look["pattern"]]())
-            p.step(self.pattern_dt if self.pattern_dt is not None and self.in_beat(z) else dt, look["speed"])
-            if p.grid:
-                v = p.render(rows, cols, look["scale"])
-            else:
-                v = p.render(max(4, rows * 4), max(4, cols * 4), look["scale"])
-                v = cv2.resize(np.ascontiguousarray(v, np.float32), (cols, rows), interpolation=cv2.INTER_AREA)
+            # lights of one area with a layout and the same pattern share one picture, so it runs across all of them
+            shared = (z["area"], slot, rows, cols, look["pattern"], look["speed"], look["scale"]) if place else None
+            v = self.area_frames.get(shared) if place else None
+            if v is None:
+                p = self._zone_source(z["id"], slot, ("pattern", look["pattern"]),
+                                      lambda: xi_patterns.PATTERNS[look["pattern"]]())
+                p.upright = bool(place)
+                p.step(self.pattern_dt if self.pattern_dt is not None and self.in_beat(z) else dt, look["speed"])
+                if p.grid:
+                    v = p.render(rows, cols, look["scale"])
+                else:
+                    f = 4 // MAP_DETAIL if place else 4  # the same maths per light either way
+                    v = p.render(max(4, rows * f), max(4, cols * f), look["scale"])
+                    v = cv2.resize(np.ascontiguousarray(v, np.float32), (cols, rows), interpolation=cv2.INTER_AREA)
+                if place:
+                    self.area_frames[shared] = v
             v = np.clip(np.asarray(v, np.float32).reshape(rows, cols), 0, 1)[..., None]
             hi = np.array(hex_to_bgr(look["color"]) if color_zone else (255, 255, 255), np.float32)
             lo = np.array(hex_to_bgr(look["color2"]) if color_zone else (0, 0, 0), np.float32)
@@ -1533,6 +1573,8 @@ class Engine:
                 self.error = f"{z['name']}: {e}"
                 self.bad_media[path] = time.monotonic() + MEDIA_RETRY  # not on every frame: opening is slow
                 return np.zeros((rows, cols, 3), np.uint8)
+        if place:
+            grid = map_sample(grid, place)
         if look["level"] < 1.0:
             grid = (grid.astype(np.float32) * look["level"]).astype(np.uint8)
         return grid
@@ -1677,6 +1719,7 @@ class Engine:
             self.canvas = cv2.resize(self.canvas, (W, H))
         self.adjusted = self.look()[self.canvas]  # contrast + brightness
 
+        self.area_frames = {}  # this frame's pattern pictures, shared by an area's lights (render_look)
         buffers = {}  # (ip, port) -> bytearray(512), used length
         self.zone_grids = []
         lut = self.lut()
@@ -1959,6 +2002,47 @@ def core_selftest():
     assert eng.aims_for(head, head["look"], 0) == [(0.5, 0.0), (0.5, 0.0)], "no spot = Parked"
     assert list(encode_jobs(eng.zone_grids[iz], haze["channels"], eng.lut(), None, 2, False)[0, 0]) == [160, 160]
     assert list(encode_jobs(eng.zone_grids[ir], relay["channels"], eng.lut(), None, 0, True)[0, 0]) == [255]
+    # a layout (Dec 28): two upright 8-section bars, one above the other, and a one-pixel light beside them
+    e4 = Engine(dict(cfg, zones=[]))
+    rgb = [{"job": j, "pixel": p} for p in range(1, 9) for j in ("red", "green", "blue")]
+    bars_xy = [[0.0, (s + 9 * b) / 16] for b in range(2) for s in range(8)]
+    e4.cfg["zones"] = [
+        normalize_zone(dict(DEFAULT_ZONE, ip="127.0.0.1", id="bars", area="Stage", cols=16, channels=rgb,
+                            map={"rows": 17, "cols": 9, "xy": bars_xy})),
+        normalize_zone(dict(DEFAULT_ZONE, ip="127.0.0.1", id="side", area="Stage", cols=1, start_channel=101,
+                            channels=[{"job": "red"}, {"job": "green"}, {"job": "blue"}],
+                            map={"rows": 17, "cols": 9, "xy": [[1.0, 0.5]]}))]
+    assert e4.cfg["zones"][0]["map"]["rows"] == 17
+    assert normalize_map({"rows": 2, "cols": 2, "xy": [[0, 0]]}, 16) is None, "a map for other lights is ignored"
+    for name in xi_patterns.PATTERNS:
+        for i in (0, 1):
+            e4.set_look(i, {"mode": "pattern", "pattern": name, "color": "#ff0000"})
+        for _ in range(4):
+            e4.tick(0.05)
+        assert e4.zone_grids[0].shape == (1, 16, 3) and e4.zone_grids[1].shape == (1, 1, 3), name
+        assert len(e4.area_frames) == 1, f"{name}: one picture for the whole area"
+    for i in (0, 1):
+        e4.set_look(i, {"mode": "pattern", "pattern": "Bounce", "color": "#ff0000"})
+    tops = []
+    for _ in range(132):  # the glow runs down through both bars, in order
+        e4.tick(1 / 60)
+        tops.append(int(e4.zone_grids[0][0, :, 2].argmax()))
+    assert tops == sorted(tops) and set(range(1, 14)) <= set(tops), tops
+    # Equalizer stands up on a wall: whatever is lit is lit from the bottom
+    e4.set_look(0, {"mode": "pattern", "pattern": "Equalizer", "color": "#ff0000"})
+    for _ in range(60):
+        e4.tick(0.05)
+        col = e4.zone_grids[0][0, :, 2].astype(int)
+        assert (np.diff(col) >= 0).all(), col
+    # a follow look takes the main picture where each pixel hangs
+    e4.set_look(0, {"mode": "follow"})
+    e4.canvas = np.zeros((e4.cfg["canvas_h"], e4.cfg["canvas_w"], 3), np.uint8)
+    e4.canvas[: e4.cfg["canvas_h"] // 2] = 255
+    e4.paused = True
+    e4.tick(0.05)
+    col = e4.zone_grids[0][0, :, 2]
+    assert col[:7].min() == 255 and col[9:].max() == 0, col
+
     # lights with sections (Dec 17): 2 pixel bars of 8 RGBA sections + whole-bar strobe and dimmer (Mega Bar 34ch)
     bar_ch = ([{"job": j, "pixel": p} for p in range(1, 9) for j in ("red", "green", "blue", "amber")]
               + [{"job": "shutter", "value": 0}, {"job": "dimmer"}])

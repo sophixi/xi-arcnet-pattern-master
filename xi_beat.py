@@ -22,6 +22,7 @@ NO_BEAT_SECONDS = 4.0      # no beat this long: lights hold at Highest
 SWITCH_DECK_SECONDS = 2.0  # the followed deck silent this long: follow whichever plays next
 MOTION_REF_BPM = 120.0     # patterns locked to the beat move at their normal speed at this tempo
 FLASHING_DEPTH = 70        # a pulse on every beat deeper than this counts as flashing
+BIND_RETRY_SECONDS = 10    # the port is taken: how often to try again
 PULSE_FADE = 0.7           # the fade from Highest to Lowest takes this much of the beat (or bar)
 DEFAULT_BEAT = {"on": False, "low": 30, "high": 100, "bar": False, "areas": []}
 
@@ -151,36 +152,55 @@ class BeatTracker:
 
 class BeatListener:
     """Listens on UDP 50001 in a background thread. If the port can't be opened (rekordbox running on this PC,
-    another copy of the app) it says so in `problem` and the lights simply don't pulse."""
+    another copy of the app) it says so in `problem`, the lights simply don't pulse, and it tries again every
+    few seconds, so closing the other program is enough (Dec 28: it used to try once, at start-up)."""
 
-    def __init__(self, tracker, port=BEAT_PORT):
+    def __init__(self, tracker, port=BEAT_PORT, retry=BIND_RETRY_SECONDS):
         self.tracker = tracker
+        self.port = port
+        self.retry = retry
         self.problem = ""
         self.sock = None
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind(("", port))
-            s.settimeout(1.0)
-            self.sock = s
-        except OSError as e:
-            self.problem = f"Can't listen for the DJ booth on port {port} ({e}). Is rekordbox running on this PC?"
-            return
-        self._stop = False
+        self._stop = threading.Event()
+        self._open()
         threading.Thread(target=self._run, daemon=True).start()
 
+    def _open(self):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("", self.port))
+            s.settimeout(1.0)
+        except OSError as e:
+            s.close()
+            self.problem = (f"Can't listen for the DJ booth: another program (usually rekordbox) or Windows itself is "
+                            f"holding port {self.port}. Trying again every {self.retry:g} seconds. ({e})")
+            return
+        self.problem = ""
+        self.sock = s
+
     def _run(self):
-        while not self._stop:
+        while not self._stop.is_set():
+            if self.sock is None:
+                if not self._stop.wait(self.retry):
+                    self._open()
+                continue
             try:
                 data, _ = self.sock.recvfrom(2048)
             except socket.timeout:
                 continue
+            except ConnectionResetError:
+                continue  # Windows reports an unreachable reply this way: the port itself is fine
             except OSError:
-                break
+                if self._stop.is_set():
+                    break
+                self.sock.close()
+                self.sock = None
+                continue
             self.tracker.feed(data)
 
     def close(self):
-        self._stop = True
+        self._stop.set()
         if self.sock:
             try:
                 self.sock.close()
@@ -239,4 +259,23 @@ def beat_selftest():
     assert abs(beat_level({"low": 30, "high": 100}, 0) - 1.0) < 1e-9
     assert abs(beat_level({"low": 30, "high": 100}, 0.7) - 0.3) < 1e-9
     assert abs(beat_level({"low": 30, "high": 100}, None) - 1.0) < 1e-9
+    # A taken port is tried again, and heard once it's free
+    held = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):  # how another program holds a port on Windows
+        held.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    held.bind(("", 0))
+    port = held.getsockname()[1]
+    tr = BeatTracker()
+    lis = BeatListener(tr, port=port, retry=0.05)
+    assert lis.problem and lis.sock is None, "a held port is reported"
+    held.close()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as out:
+        for _ in range(100):
+            if tr.heard():
+                break
+            if not lis.problem:
+                out.sendto(beat_packet(), ("127.0.0.1", port))
+            time.sleep(0.05)
+    assert tr.heard() and not lis.problem, "the port is picked up once it is free"
+    lis.close()
     return True
