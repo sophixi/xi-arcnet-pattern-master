@@ -45,6 +45,7 @@ func (l *Link) consoleGone(s *State) {
 	if id := s.ConsoleGone.id(); id != "" && id != l.goneDone {
 		l.goneDone = id
 		l.boxes.TakeBack()
+		l.stepAside()
 	}
 }
 

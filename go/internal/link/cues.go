@@ -328,6 +328,7 @@ func (l *Link) Tap(t Tap) bool {
 	case "takeBack": // from the console, also when the internet is down
 		e.HandedOver = false
 		l.boxes.TakeBack()
+		l.stepAside()
 		if l.state != nil {
 			l.state.HandedOver = false
 		}

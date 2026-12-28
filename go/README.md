@@ -4,23 +4,49 @@ The lighting PC's app, rewritten to run many more zones and to need nothing done
 
 ## Stages
 
-1. **Engine (done):** patterns, colours, zones, fades, scenes, timelines, single lights, venue-wide patterns, Beat sync, Autopilot, Flash, tests, the aim pad, and Art-Net out. Reads the Python app's `xi_config.json` and never writes it.
-2. **XI Booking link:** pairing, sync, instant updates (Pusher), Boxes & zones edits, box health, Find boxes, the live channel view.
-3. **Service:** starts with the PC, restarts itself, updates only when no show is on, goes back to the last good version by itself, the local backup page, an installer.
-4. **Try-out** on the venue PC, then the switch. Python stays installed as the fallback.
+1. **Engine (done):** patterns, colours, zones, fades, scenes, timelines, single lights, venue-wide patterns, Beat sync, Autopilot, Flash, tests, the aim pad, and Art-Net out.
+2. **XI Booking link (done):** pairing, sync, instant updates (Pusher), Boxes & zones edits, box health, Find boxes, the live channel view, the local backup page, and stepping aside for a console.
+3. **Service (done, not tried on the venue PC):** starts with the PC, restarts itself, updates when nothing is going on, goes back to the last good version by itself, an installer.
+4. **Try-out** on the venue PC, then the switch, when Sophi says. XI Booking's new Lighting section (its branch `claude/project-thread-71uo4i`) goes live together with it.
+5. **Song light shows:** playing XI Library's show for the track a CDJ plays. Rules: XI Booking's `src/lib/lighting-songs.ts`. Not started; `knows` in `internal/link/status.go` doesn't list "songs" until it works.
+
+## On the PC
+
+- **Installing:** unzip `XI-Lighting-Setup.zip` (release `xi-lighting`) and open **Install XI Lighting.exe**. It takes the Python app's settings, key and media with it, closes that app and takes it off the start-up list. Windows asks for permission once.
+- **Going back:** open the old XI Pattern Master. While it's open this one sends nothing. It also puts itself back on the start-up list.
+- **How it's doing:** the **XI Lighting** shortcut on the desktop, `http://127.0.0.1:8786` (only on the PC itself). The code to connect to XI Booking shows there.
+- Everything is in `C:\ProgramData\XI Lighting`: `xi_config.json`, `media`, `lighting.log`, `versions`. The Windows service `XILighting` runs as LocalService.
+- The service is the **keeper** (`internal/keeper`): it runs `xi-lighting run` as a program of its own and starts it again when it stops or is silent for 15 s. A new version is on trial for 10 minutes; if it stops twice in that time the one before comes back and the bad one is never installed again. Updates never replace the keeper: to change that, run the installer again.
+- **Updates:** `go-release.yml` publishes every push to main that touches `go/`. The PC looks at `update_hour` and when asked from XI Booking, checks the file against GitHub's checksum, has it test itself, and waits while `Link.Busy` gives a reason: a show (`showUntil` in the sync), a DJ heard, a cue within 15 minutes, a test. The lights hold their look meanwhile.
+
+## Consoles
+
+Two senders on one box make the lights flicker, so while a console is on the lighting network nothing is sent to the stage's boxes (`internal/boxes/console.go`, `internal/link/console.go`; Sophi, Dec 28). A box is the stage's when a zone on it is in an area named like XI Booking's `stagePart`. The array and the rest carry on.
+
+| Sign | Seen | Leaves |
+|---|---|---|
+| It asks for boxes (ArtPoll), or answers us as a controller, or broadcasts light data | at once, at the latest at our next question (10 s) | 25 s of silence |
+| Only a stage box reports two senders (a console with discovery off that sends straight to the box) | after about 5 to 15 s, with flicker till then | **can't be seen**: someone says so (consoleGone, or the button on either page) |
+
+A phone app that looks for Art-Net boxes counts as a console too: it can't be told apart. sACN consoles only show in the second way. Not tried with a real console yet. Hand over in XI Booking still stops everything until Take back, and wins.
 
 ## Where things are
 
 | Folder | What |
 |---|---|
-| `cmd/xi-lighting` | The program. Without `-send` it works everything out and sends nothing. |
+| `cmd/xi-lighting` | The program and its commands (see `main.go`). `keep -quiet -root <folder>` runs it here: it works everything out and sends nothing. |
+| `internal/app` | One loop with everything in it, this PC's own page, updates. |
+| `internal/link` | XI Booking: `apply.go` makes the lights match its state, `cues.go` cues and taps, `status.go` the report. |
+| `internal/boxes` | Box health, Find boxes, consoles. |
+| `internal/page` | The backup page for phones. |
+| `internal/keeper`, `internal/update` | Keeping it running; new versions. |
 | `internal/engine` | `Tick(dt)`: draws every zone (on all processor cores) and sends it. `engine.go` time, looks and scenes; `draw.go` zones; `layout.go` where lights hang; `output.go` channel values; `source.go` pictures and video. |
 | `internal/patterns` | The 58 patterns and the colours. |
 | `internal/config` | The settings file, checked field by field. |
 | `internal/beat` | The DJ booth's beat. |
 | `internal/img`, `internal/rng` | The parts of OpenCV and numpy the Python app uses, giving the same numbers. |
 
-Video is played by `ffmpeg` (next to the program, or installed), in its own process. The installer will bring it.
+Video is played by `ffmpeg` in its own process. The installer brings it.
 
 ## Checking it against the Python app
 
@@ -34,9 +60,17 @@ python go/internal/engine/testdata/golden.py . /tmp/many.json.gz 50 anyword     
 cd go && go test ./... && XI_GOLDEN=/tmp/many.json.gz go test ./internal/engine -run Parity
 ```
 
-The recording in git was made Dec 27 from main plus two branches that weren't merged yet: `claude/project-thread-71uo4i` (ccb0fea: venue-wide patterns, timelines, single lights) and `claude/project-thread-czzm3q` (aa4e749: wall patterns as the main picture, low and high brightness). Recording again needs both.
+The connection has its own recording, `internal/link/testdata/golden_link.json.gz`: random evenings of syncs, taps, cues, zone edits, internet trouble and restarts.
 
-Different on purpose: the Python app's test mode for its own window isn't here; a paused show really stops (in Python, patterns in Beat sync's areas keep moving); the main picture isn't drawn when no zone shows it.
+```
+python go/internal/link/testdata/golden_link.py . go/internal/link/testdata/golden_link.json.gz 8
+python go/internal/link/testdata/golden_link.py . /tmp/many.json.gz 120 anyword
+cd go && XI_GOLDEN=/tmp/many.json.gz go test ./internal/link -run Parity
+```
+
+The recordings in git were made Dec 27 from main plus two branches that weren't merged yet: `claude/project-thread-71uo4i` (ccb0fea: venue-wide patterns, timelines, single lights) and `claude/project-thread-czzm3q` (aa4e749: wall patterns as the main picture, low and high brightness). Recording again needs both.
+
+Different on purpose: after a restart the main picture comes back (the Python app forgets it and shows Noise); the Python app's test mode for its own window isn't here; a paused show really stops (in Python, patterns in Beat sync's areas keep moving); the main picture isn't drawn when no zone shows it.
 
 ## Speed
 

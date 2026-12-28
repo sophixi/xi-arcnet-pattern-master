@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -102,9 +103,17 @@ type rig struct {
 	dir string
 	t   float64
 	out packets
+
+	micros atomic.Int64
 }
 
-func (r *rig) wall() time.Time { return time.UnixMicro(int64(math.Round(r.t * 1e6))) }
+// wall is also read by the link's helpers, beside the test.
+func (r *rig) wall() time.Time { return time.UnixMicro(r.micros.Load()) }
+
+func (r *rig) step(seconds float64) {
+	r.t += seconds
+	r.micros.Store(int64(math.Round(r.t * 1e6)))
+}
 
 func (r *rig) begin(t testing.TB, settings any) {
 	cfg, err := config.Parse(settings)
@@ -112,6 +121,7 @@ func (r *rig) begin(t testing.TB, settings any) {
 		t.Fatal(err)
 	}
 	r.out = packets{}
+	r.step(0)
 	e := engine.New(cfg, r.dir, r.out)
 	clock := func() float64 { return r.t }
 	e.Clock, e.Mono, e.Tracker.Clock = clock, clock, clock
@@ -177,7 +187,7 @@ func TestParity(t *testing.T) {
 					r.begin(t, saved)
 				}
 				for range step.Frames {
-					r.t += 0.1
+					r.step(0.1)
 					clear(r.out)
 					r.eng.Tick(0.1)
 					if p := r.eng.Problem(); p != "" {

@@ -164,6 +164,7 @@ func (a *App) Run(stop <-chan struct{}) error {
 			}
 			a.everySecond(now)
 		}
+		a.save(now)
 		if a.Pages && now.Sub(address) >= addressEvery {
 			address = now
 			a.findAddress()
@@ -198,14 +199,6 @@ func (a *App) Run(stop <-chan struct{}) error {
 
 // everySecond is what doesn't need doing every frame.
 func (a *App) everySecond(now time.Time) {
-	if a.link.Changed() && a.saveAt.IsZero() {
-		a.saveAt = now.Add(saveAfter)
-	}
-	if !a.saveAt.IsZero() && now.After(a.saveAt) && !a.saving {
-		a.saveAt, a.saving = time.Time{}, true
-		s := a.snapshot()
-		go func() { a.written <- s.Save(a.settings()) }()
-	}
 	if a.net != nil {
 		a.net.Bind(a.eng.Cfg.BindIP)
 	}
@@ -218,6 +211,18 @@ func (a *App) everySecond(now time.Time) {
 		}
 	}
 	a.link.Problem = a.problem
+}
+
+// save writes what changed, a moment later and beside the loop.
+func (a *App) save(now time.Time) {
+	if a.link.Changed() && a.saveAt.IsZero() {
+		a.saveAt = now.Add(saveAfter)
+	}
+	if !a.saveAt.IsZero() && now.After(a.saveAt) && !a.saving {
+		a.saveAt, a.saving = time.Time{}, true
+		s := a.snapshot()
+		go func() { a.written <- s.Save(a.settings()) }()
+	}
 }
 
 func (a *App) snapshot() *config.Config {

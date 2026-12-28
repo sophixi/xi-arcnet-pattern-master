@@ -32,7 +32,7 @@ func TestConsoleGetsTheStage(t *testing.T) {
 	b := &stageBoxes{early: true}
 	r.boxes = b
 	tick := func() map[string][]byte {
-		r.t += 0.3
+		r.step(0.3)
 		clear(r.out)
 		r.Tick()
 		r.eng.Tick(0.1)

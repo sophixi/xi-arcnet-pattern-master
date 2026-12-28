@@ -1,0 +1,56 @@
+name: Publish XI Lighting (Go)
+
+# Builds the Go version and puts it on the release tagged "xi-lighting", where installed copies look for updates. The
+# Python app on the lighting PC looks only at the release tagged "latest" and never sees this one.
+on:
+  push:
+    branches: [main]
+    paths: ["go/**", "!go/**.md", ".github/workflows/go-release.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: go-release
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Test
+        working-directory: go
+        run: go vet ./... && go test ./...
+      - name: Build
+        working-directory: go
+        run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${{ github.sha }}" -o ../out/xi-lighting.exe ./cmd/xi-lighting
+      - name: Add ffmpeg for the first install
+        working-directory: out
+        run: |
+          base=https://github.com/BtbN/FFmpeg-Builds/releases/download/latest
+          zip=ffmpeg-master-latest-win64-lgpl.zip
+          curl -fsSL --retry 4 -o "$zip" "$base/$zip"
+          curl -fsSL --retry 4 "$base/checksums.sha256" | grep " $zip\$" | sha256sum -c -
+          unzip -q -j "$zip" '*/bin/ffmpeg.exe' '*/LICENSE.txt' -d setup
+          mv setup/LICENSE.txt setup/ffmpeg-license.txt
+          cp xi-lighting.exe "setup/Install XI Lighting.exe"
+          (cd setup && zip -q ../XI-Lighting-Setup.zip *)
+      - name: Publish
+        working-directory: out
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: "Built from commit ${{ github.sha }}. First time on a PC: unzip XI-Lighting-Setup.zip and open Install XI Lighting.exe. It updates itself after that."
+        run: |
+          # GitHub sometimes answers with an error for a moment: installed copies just keep the version they have
+          for i in 1 2 3 4; do
+            gh release delete xi-lighting --yes --cleanup-tag 2>/dev/null || true
+            gh release create xi-lighting xi-lighting.exe XI-Lighting-Setup.zip --title "XI Lighting" --notes "$NOTES" --target "$GITHUB_SHA" --latest=false && exit 0
+            sleep $((15 * i))
+          done
+          exit 1
