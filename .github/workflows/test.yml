@@ -5,6 +5,7 @@ name: Self-test
 # (build-exe.yml), and that reaches the lighting PC.
 on:
   pull_request:
+    paths-ignore: ["go/**", "**.md", ".github/workflows/go.yml"]
 
 permissions:
   contents: read

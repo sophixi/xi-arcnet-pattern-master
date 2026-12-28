@@ -1,0 +1,733 @@
+// Package engine turns the settings into light: every frame it draws each zone's look and sends it to the boxes. It is
+// xi_core.py's Engine in Go, checked against it value by value (parity_test.go).
+//
+// Everything here runs on one goroutine: the caller's. Inside a frame the zones are drawn on every processor core.
+package engine
+
+import (
+	"fmt"
+	"math"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/beat"
+	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/config"
+	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/img"
+	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/patterns"
+)
+
+const (
+	releaseFrames  = 3   // dark frames sent to a universe no zone uses any more (the network can drop one)
+	loopBeats      = 8   // a timeline's loop is two bars...
+	loopSeconds    = 4.0 // ... or this long at 120 BPM, which is how the beat clock counts
+	scrollCols     = 8   // words and drawings scroll this many bulbs a second per 1 of speed
+	testStep       = 0.6 // seconds a light stays on in a test
+	watchRate      = 10  // frames a second kept for the live channel view
+	maxWatchFrames = 20
+	parked         = "Parked"
+)
+
+// sweepLeg is the seconds a moving head takes from one spot to the next.
+var sweepLeg = map[int]float64{1: 20, 2: 40}
+
+// Engine holds everything that's playing.
+type Engine struct {
+	Cfg     *config.Config
+	Dir     string // the media folder is inside it, unless the settings give a full path
+	Net     Sender
+	Tracker *beat.Tracker
+	Beat    beat.Settings
+	Clock   func() float64 // wall clock in seconds, for tests and the aim pad sent by XI Booking
+	Mono    func() float64 // seconds that only go forward
+
+	Paused, Blackout bool
+	HandedOver       bool                   // a console runs the lights: send nothing at all
+	Venue            map[string]*config.Map // zone id -> its lights on the grid the whole venue shares
+	Autopilot        *Autopilot
+	Flash            *Flash
+	Test             *Test
+	Aim              *Aim
+	Watch            *Watch
+	WatchFrames      [][]byte
+	Sent             int // universes sent last frame
+
+	main        mainPicture
+	everyFrame  bool // tests: draw the main picture even when no zone shows it, as the Python app does
+	zones       map[string]*zoneState
+	universes   map[place]*universe
+	colourClock float64 // what colour changes count by, the same for every zone
+	beatClock   float64 // the same bent to the beat: half a second is one beat
+	patternDt   float64
+	beatPos     *float64
+	pilotPos    *float64
+	sceneStart  float64
+	watchNext   float64
+	wide        []*wideSource
+	badMedia    sync.Map // path -> when to try it again
+	problem     atomic.Pointer[string]
+	gamma, look table
+}
+
+type table struct {
+	key [2]float64
+	v   [256]uint8
+}
+
+// Autopilot goes through scenes without anyone touching anything.
+type Autopilot struct {
+	Scenes []string
+	Index  int
+	Beats  float64
+	Loops  int
+	BPM    float64
+	Keep   map[string]bool // zones someone set by hand, left alone
+	Beat   *beat.Settings  // for scenes without their own
+}
+
+// Flash is lights held at full white: zone id -> its lights, nil = all of them.
+type Flash struct {
+	Zones map[string][]int
+	Until float64
+}
+
+// Test lights a zone's lights one after another; Light one light, blinking; Channel only that channel of it.
+type Test struct {
+	Zone           string
+	Start, Until   float64
+	Light, Channel *int
+}
+
+// Aim is the aim pad: a light of a zone (less than 0 = all) pointed by hand.
+type Aim struct {
+	Zone      string
+	Light     int
+	Pan, Tilt float64
+	Until     float64
+}
+
+// Watch is the universe someone is looking at on XI Booking.
+type Watch struct {
+	IP    string
+	Port  int
+	Until float64
+}
+
+type zoneState struct {
+	sources  map[string]*source // by slot: "cur", "old", and "cur/0", "cur/1"... for single lights
+	drawings map[string]*keptDrawing
+	fade     *fade
+	started  float64 // beatClock when its look began, for timelines
+	relay    bool
+	sweep    float64
+	grid     *img.Image
+	enc      []uint8
+	resize   img.Resizer
+}
+
+type keptDrawing struct {
+	key drawingKey
+	d   *drawing
+}
+
+type fade struct {
+	from      config.Look
+	start     float64
+	t, dur    float64
+	levelOnly bool // the same video or picture keeps playing; only its brightness fades
+}
+
+// source is what a look plays from: a pattern, a drawing's scroll, a picture or a video.
+type source struct {
+	key    string
+	t      float64
+	draw   patterns.Drawer
+	scroll float64
+	still  *img.Image
+	media  media
+}
+
+func (s *source) close() {
+	if s != nil && s.media != nil {
+		s.media.close()
+	}
+}
+
+// clone is the same moment again, for a look that carries on while the old one fades.
+func (s *source) clone() *source {
+	c := *s
+	if s.draw != nil {
+		c.draw = s.draw.Clone()
+	}
+	return &c
+}
+
+type wideSource struct {
+	key  shareKey
+	src  *source
+	used bool
+}
+
+// universe is what a box last got.
+type universe struct {
+	place
+	data    [512]byte
+	written bool // this frame
+	used    int  // channels written this frame
+	live    int  // channels this app has been sending
+	dark    int  // dark frames still to send, once nobody uses it
+	was     int  // channels to darken
+}
+
+// New sets everything up; nothing is sent until the first Tick.
+func New(cfg *config.Config, dir string, net Sender) *Engine {
+	start := time.Now()
+	e := &Engine{Cfg: cfg, Dir: dir, Net: net, Tracker: beat.NewTracker(), Beat: beat.Default(),
+		Clock:     func() float64 { return float64(time.Now().UnixNano()) / 1e9 },
+		Mono:      func() float64 { return time.Since(start).Seconds() },
+		zones:     map[string]*zoneState{},
+		universes: map[place]*universe{},
+	}
+	if e.Play(cfg.LastPlayed) != nil {
+		e.Play(patternPrefix + patterns.All[0].Name)
+	}
+	return e
+}
+
+// Problem is the last thing that went wrong while drawing, "" when nothing has.
+func (e *Engine) Problem() string {
+	if p := e.problem.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+func (e *Engine) report(format string, a ...any) { e.problem.Store(new(fmt.Sprintf(format, a...))) }
+
+func (e *Engine) state(id string) *zoneState {
+	st := e.zones[id]
+	if st == nil {
+		st = &zoneState{sources: map[string]*source{}, drawings: map[string]*keptDrawing{}}
+		e.zones[id] = st
+	}
+	return st
+}
+
+func (e *Engine) mediaDir() string {
+	if filepath.IsAbs(e.Cfg.MediaFolder) {
+		return e.Cfg.MediaFolder
+	}
+	return filepath.Join(e.Dir, e.Cfg.MediaFolder)
+}
+
+// ZoneGrid is the zone's colours as last drawn, nil before that.
+func (e *Engine) ZoneGrid(id string) *img.Image { return e.state(id).grid }
+
+// Tick draws one frame, dt seconds after the last, and sends it.
+func (e *Engine) Tick(dt float64) {
+	cfg := e.Cfg
+	step := dt
+	if e.Paused {
+		step = 0
+	} else {
+		e.patternDt = e.motion(dt)
+		e.colourClock += dt
+		e.beatClock += e.patternDt
+		e.runAutopilot(dt)
+	}
+	e.drawMain(step)
+	if key := [2]float64{cfg.Gamma}; e.gamma.key != key {
+		e.gamma = table{key, gammaTable(cfg.Gamma)}
+	}
+	for _, w := range e.wide {
+		w.used = false
+	}
+	e.drawZones(step)
+	e.wide = slices.DeleteFunc(e.wide, func(w *wideSource) bool { return !w.used })
+	e.send()
+}
+
+// drawZones draws every zone. Zones that share a picture are drawn one after another, the rest at the same time.
+func (e *Engine) drawZones(dt float64) {
+	shares := map[string]bool{} // areas with a venue-wide look somewhere
+	for i := range e.Cfg.Zones {
+		if z := &e.Cfg.Zones[i]; z.Enabled && z.Map != nil && e.anyLook(z, isWide) {
+			shares[z.Area] = true
+		}
+	}
+	var jobs [][]*config.Zone
+	at := map[string]int{}
+	for i := range e.Cfg.Zones {
+		z := &e.Cfg.Zones[i]
+		e.state(z.ID)
+		if !z.Enabled {
+			continue
+		}
+		key := "zone " + z.ID
+		switch {
+		case z.Map != nil && shares[z.Area] || z.Map == nil && e.anyLook(z, isWide):
+			key = "venue"
+		case z.Map != nil:
+			key = "area " + z.Area
+		}
+		if n, ok := at[key]; ok {
+			jobs[n] = append(jobs[n], z)
+			continue
+		}
+		at[key] = len(jobs)
+		jobs = append(jobs, []*config.Zone{z})
+	}
+	run := func(job []*config.Zone) {
+		f := &frame{Engine: e, dt: dt, pictures: map[shareKey]*picture{}}
+		for _, z := range job {
+			f.zone(z)
+		}
+	}
+	workers := min(len(jobs), runtime.GOMAXPROCS(0))
+	if workers <= 1 {
+		for _, j := range jobs {
+			run(j)
+		}
+		return
+	}
+	var next atomic.Int64
+	var wait sync.WaitGroup
+	for range workers {
+		wait.Go(func() {
+			for n := int(next.Add(1)) - 1; n < len(jobs); n = int(next.Add(1)) - 1 {
+				run(jobs[n])
+			}
+		})
+	}
+	wait.Wait()
+}
+
+// anyLook says whether anything a zone may be drawing right now matches.
+func (e *Engine) anyLook(z *config.Zone, match func(*config.Look) bool) bool {
+	if fd := e.state(z.ID).fade; fd != nil && inLook(&fd.from, match) {
+		return true
+	}
+	return inLook(&z.Look, match)
+}
+
+func inLook(l *config.Look, match func(*config.Look) bool) bool {
+	if match(l) {
+		return true
+	}
+	for i := range l.Picks {
+		if match(&l.Picks[i].Look) {
+			return true
+		}
+	}
+	for i := range l.Steps {
+		if inLook(&l.Steps[i].Look, match) {
+			return true
+		}
+	}
+	return false
+}
+
+func isWide(l *config.Look) bool    { return l.Wide }
+func isFollow(l *config.Look) bool  { return l.Mode == "follow" }
+func hasParts(l *config.Look) bool  { return l.Steps != nil || l.Picks != nil || l.LightLevels != nil }
+func atLeast0(n *int, max int) bool { return n != nil && *n >= 0 && *n < max }
+
+// send merges the zones into universes and puts them on the network.
+func (e *Engine) send() {
+	e.Sent = 0
+	if e.HandedOver {
+		// A console runs the lights. One frame from here would be mixed in with its own, so nothing goes out: no look,
+		// no dark frame, no blackout. The boxes hold what they had until the console starts.
+		for k, u := range e.universes {
+			if u.live == 0 {
+				delete(e.universes, k)
+			}
+		}
+		return
+	}
+	if e.Blackout {
+		e.sendDark()
+		return
+	}
+	var order []*universe
+	for i := range e.Cfg.Zones {
+		z := &e.Cfg.Zones[i]
+		if !z.Enabled || z.Problem() != "" {
+			continue
+		}
+		st := e.state(z.ID)
+		if st.enc == nil {
+			continue
+		}
+		rows, cols := z.Rows, z.Cols
+		if len(z.Channels) > 0 {
+			rows, cols = 1, z.Lights()
+		}
+		var u *universe
+		patch(z, st.enc, rows, cols, func(port, start int, data []uint8) {
+			if u == nil || u.port != port {
+				if u = e.universe(place{z.IP, port}); !u.written {
+					u.data, u.written, u.used = [512]byte{}, true, 0
+					order = append(order, u)
+				}
+			}
+			u.used = max(u.used, start+copy(u.data[start:], data))
+		})
+	}
+	for k, u := range e.universes {
+		if u.written {
+			// one that got shorter keeps its old length, so the channels nobody uses now go dark
+			u.written, u.dark = false, 0
+			u.live = max(u.used, u.live)
+			continue
+		}
+		// A box holds the last frame it was sent. When the last zone on a universe is removed, switched off or moved,
+		// send it dark a few times, or its lights would stay lit as they were.
+		if u.live > 0 {
+			u.was, u.live, u.dark = u.live, 0, releaseFrames
+		}
+		if u.dark == 0 {
+			delete(e.universes, k)
+			continue
+		}
+		e.Net.Send(u.ip, u.port, make([]byte, u.was))
+		u.dark--
+	}
+	for _, u := range order {
+		e.Net.Send(u.ip, u.port, u.data[:u.live])
+	}
+	e.Net.End()
+	e.Sent = len(order)
+	e.keepWatch(func(p place) []byte {
+		if u := e.universes[p]; u != nil && slices.Contains(order, u) {
+			return u.data[:u.live]
+		}
+		return nil
+	})
+}
+
+// sendDark is a true blackout: all 512 channels at 0 on every universe any zone uses, on or off.
+func (e *Engine) sendDark() {
+	sent := map[place]bool{}
+	dark := make([]byte, 512)
+	for i := range e.Cfg.Zones {
+		z := &e.Cfg.Zones[i]
+		if z.Problem() != "" {
+			continue
+		}
+		for _, port := range Universes(z) {
+			if p := (place{z.IP, port}); !sent[p] {
+				sent[p] = true
+				e.Net.Send(p.ip, p.port, dark)
+			}
+		}
+	}
+	e.Net.End()
+	e.Sent = len(sent)
+	e.keepWatch(func(p place) []byte {
+		if sent[p] {
+			return dark
+		}
+		return nil
+	})
+}
+
+func (e *Engine) universe(p place) *universe {
+	u := e.universes[p]
+	if u == nil {
+		u = &universe{place: p}
+		e.universes[p] = u
+	}
+	return u
+}
+
+// keepWatch keeps a copy of what just went out on the universe someone is looking at.
+func (e *Engine) keepWatch(sent func(place) []byte) {
+	w, now := e.Watch, e.Mono()
+	if w == nil || now >= w.Until {
+		e.WatchFrames = nil
+		return
+	}
+	if now < e.watchNext {
+		return
+	}
+	e.watchNext = max(e.watchNext+1.0/watchRate, now)
+	e.WatchFrames = append(e.WatchFrames, slices.Clone(sent(place{w.IP, w.Port})))
+	e.WatchFrames = e.WatchFrames[max(0, len(e.WatchFrames)-maxWatchFrames):]
+}
+
+// AllDark sends a blackout a few times, so one lost packet can't leave lights on.
+func (e *Engine) AllDark() {
+	if e.HandedOver {
+		return
+	}
+	for range 3 {
+		e.sendDark()
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// Close stops anything still playing.
+func (e *Engine) Close() {
+	for id := range e.zones {
+		e.Forget(id)
+	}
+	e.main.close()
+}
+
+// ---- time and the beat
+
+// motion is how far patterns move this frame. Normally dt. While the CDJs play and Beat sync is on it follows the beat
+// instead: the tempo sets the speed (normal at 120 BPM) and each beat gives the motion a push.
+func (e *Engine) motion(dt float64) float64 {
+	e.Tracker.SetNudge(float64(e.Cfg.BeatNudgeMS) / 1000)
+	var pos *float64
+	if e.Beat.On && e.Cfg.BeatMotion {
+		if b, ok := e.Tracker.Beats(); ok {
+			pos = &b
+		}
+	}
+	before := e.beatPos
+	e.beatPos = pos
+	if d, ok := moved(before, pos); ok {
+		return d * 60 / beat.MotionBPM
+	}
+	return dt
+}
+
+// moved is the beats between two moments; not ok when one is missing or it's a jump (another deck, a long gap).
+func moved(from, to *float64) (float64, bool) {
+	if from == nil || to == nil {
+		return 0, false
+	}
+	d := *to - *from
+	return d, d >= 0 && d <= 2
+}
+
+// timelineStart is now, for a timeline that begins now: on the nearest beat when the DJ's beat is followed.
+func (e *Engine) timelineStart() float64 {
+	if e.beatPos == nil {
+		return e.beatClock
+	}
+	p := *e.beatPos
+	return e.beatClock - (p-math.Floor(p+0.5))*60/beat.MotionBPM
+}
+
+// StepIndex is which step of a timeline is on, `at` loops after it began. loops = how long each step stays, cycle = the
+// whole scene's length: shorter steps play again until it ends, then everything starts over. The same as XI Booking's
+// src/lib/lighting-timeline.ts blockAt.
+func StepIndex(steps []config.Step, at float64, cycle int) int {
+	sum := 0
+	for _, s := range steps {
+		sum += s.Loops
+	}
+	left := math.Mod(math.Mod(max(0, at), float64(max(1, cycle))), float64(max(1, sum)))
+	for i, s := range steps {
+		if left < float64(s.Loops) {
+			return i
+		}
+		left -= float64(s.Loops)
+	}
+	return 0
+}
+
+// stepNow is the look a timeline that began at start is on; any other look is itself.
+func (e *Engine) stepNow(l *config.Look, start float64) *config.Look {
+	if len(l.Steps) == 0 {
+		return l
+	}
+	return &l.Steps[StepIndex(l.Steps, (e.beatClock-start)/loopSeconds, l.Cycle)].Look
+}
+
+// ---- looks and scenes
+
+// sameContent is two looks that show the same thing with other settings (brightness, colour, speed).
+func sameContent(a, b *config.Look) bool {
+	if a.Mode != b.Mode {
+		return false
+	}
+	switch a.Mode {
+	case "pattern":
+		return a.Pattern == b.Pattern
+	case "draw":
+		return a.Pixels == b.Pixels
+	case "media":
+		return a.Media == b.Media
+	}
+	return false
+}
+
+// SetLook changes a zone's look, fading from the old one. start is when its timeline began, for a zone joining a scene
+// that's already on; nil = now.
+func (e *Engine) SetLook(z *config.Zone, look config.Look, seconds float64, start *float64) {
+	st, old := e.state(z.ID), z.Look
+	if sameLook(&old, &look) {
+		if start != nil {
+			st.started = *start
+		}
+		return
+	}
+	began := st.started
+	switch {
+	case start != nil:
+		st.started = *start
+	case !(old.Steps != nil && sameLoops(old.Steps, look.Steps)): // a nudged slider doesn't restart a timeline
+		st.started = e.timelineStart()
+	}
+	was, now := e.stepNow(&old, began), e.stepNow(&look, st.started)
+	st.drop("old") // from a fade that hadn't finished
+	st.fade = nil
+	z.Look = look
+	if seconds <= 0 {
+		return
+	}
+	fd := &fade{from: old, start: began, dur: seconds}
+	st.fade = fd
+	if st.sources["cur"] == nil {
+		return
+	}
+	if !hasParts(&old) && !hasParts(&look) && old.Mode == "media" && sameContent(&old, &look) {
+		fd.levelOnly = true // it can't play twice at once
+		return
+	}
+	// the old look plays on while it fades out. The same pattern or words in other settings carry on from where they
+	// are, instead of starting again at every nudge of a slider.
+	type part struct {
+		look *config.Look
+		src  *source
+	}
+	var had []part
+	take := func(slot string, l *config.Look) {
+		if src := st.sources["cur"+slot]; src != nil {
+			delete(st.sources, "cur"+slot)
+			st.sources["old"+slot] = src
+			had = append(had, part{l, src})
+		}
+	}
+	carry := func(slot string, l *config.Look) {
+		for _, p := range had {
+			if l.Mode != "media" && sameContent(p.look, l) {
+				st.sources["cur"+slot] = p.src.clone()
+				return
+			}
+		}
+	}
+	eachPart(was, take)
+	st.drop("cur") // single lights a timeline has moved on from
+	eachPart(now, carry)
+}
+
+// eachPart is a look and then the looks of its single lights, with the end of the slot each plays in.
+func eachPart(l *config.Look, f func(slot string, l *config.Look)) {
+	f("", l)
+	for i := range l.Picks {
+		f(fmt.Sprintf("/%d", i), &l.Picks[i].Look)
+	}
+}
+
+func (st *zoneState) drop(slot string) {
+	for k, s := range st.sources {
+		if k == slot || len(k) > len(slot) && k[:len(slot)+1] == slot+"/" {
+			s.close()
+			delete(st.sources, k)
+		}
+	}
+}
+
+// Forget lets go of everything about a zone that's gone.
+func (e *Engine) Forget(id string) {
+	if st := e.zones[id]; st != nil {
+		st.drop("cur")
+		st.drop("old")
+		delete(e.zones, id)
+	}
+}
+
+// Scene finds a scene, nil when there is none.
+func (e *Engine) Scene(id string) *config.Scene {
+	for i := range e.Cfg.Scenes {
+		if e.Cfg.Scenes[i].ID == id {
+			return &e.Cfg.Scenes[i]
+		}
+	}
+	return nil
+}
+
+// ApplyScene plays a scene: zones it names take its looks; the rest, and the ones in keep, keep theirs. seconds nil =
+// the scene's own fade; sync = Beat sync when the scene has none of its own (nil = as it is).
+func (e *Engine) ApplyScene(id string, seconds *float64, keep map[string]bool, sync *beat.Settings) bool {
+	sc := e.Scene(id)
+	if sc == nil {
+		return false
+	}
+	fade := sc.Fade
+	if seconds != nil {
+		fade = *seconds
+	}
+	e.sceneStart = e.timelineStart()
+	for i := range e.Cfg.Zones {
+		z := &e.Cfg.Zones[i]
+		if l, ok := sc.Looks[z.ID]; ok && !keep[z.ID] {
+			e.SetLook(z, l, fade, new(e.sceneStart))
+		}
+	}
+	if sc.Beat != nil {
+		e.Beat = *sc.Beat
+	} else if sync != nil {
+		e.Beat = *sync
+	}
+	e.Cfg.CurrentScene = sc.ID
+	return true
+}
+
+// SetAutopilot starts it, or with no scenes stops it. New settings for the same scenes carry on where it was.
+func (e *Engine) SetAutopilot(a Autopilot) {
+	a.Scenes = slices.DeleteFunc(slices.Clone(a.Scenes), func(id string) bool { return e.Scene(id) == nil })
+	if len(a.Scenes) == 0 {
+		e.Autopilot = nil
+		return
+	}
+	a.Index, a.Beats = 0, 0
+	a.Loops, a.BPM = min(max(a.Loops, 1), config.MaxLoops), min(max(a.BPM, 30), 300)
+	if was := e.Autopilot; was != nil {
+		if i := slices.Index(a.Scenes, was.Scenes[was.Index]); i >= 0 {
+			a.Index, a.Beats = i, was.Beats
+		}
+	}
+	e.Autopilot = &a
+}
+
+// AutopilotStep is the scene Autopilot is on after so many beats of scene number index, and the beats it has had.
+func AutopilotStep(index int, beats float64, loops, scenes int) (int, float64) {
+	each := float64(loops * loopBeats)
+	n := math.Floor(beats / each)
+	return (index + int(n)) % scenes, beats - n*each
+}
+
+// runAutopilot goes on to the next scene when this one's time is up: counted on the DJ's beat when it's heard, else at
+// the tapped tempo.
+func (e *Engine) runAutopilot(dt float64) {
+	var pos *float64
+	if b, ok := e.Tracker.Beats(); ok {
+		pos = &b
+	}
+	before := e.pilotPos
+	e.pilotPos = pos
+	a := e.Autopilot
+	if a == nil {
+		return
+	}
+	beats, heard := moved(before, pos)
+	if !heard {
+		beats = dt * a.BPM / 60
+	}
+	index, had := AutopilotStep(a.Index, a.Beats+beats, a.Loops, len(a.Scenes))
+	a.Beats = had
+	if index != a.Index {
+		a.Index = index
+		e.ApplyScene(a.Scenes[index], nil, a.Keep, a.Beat)
+	}
+}
