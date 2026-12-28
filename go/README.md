@@ -72,6 +72,8 @@ The recordings in git were made Dec 27 from main plus two branches that weren't 
 
 Only here, not in Python: a **tapped tempo** (`tempo` in the sync, Dec 28). Patterns, colours and timelines run at its share of 120 BPM, except where Beat sync is following a CDJ that's heard. With no CDJ heard, Beat sync's areas pulse on it (`Tracker.Tap`, `Engine.pace`, `Link.applyTempo`).
 
+Also only here: **playlists** (`playlist` in the sync, Dec 28): scenes one after another, each for some seconds or some beats. It is Autopilot with a length for every scene (`Autopilot.Stops`, `runPlaylist`). Seconds are counted in `Tick`; beats on the scene's own clock (`beatClock` from `sceneStart`), so a block ends where its timeline does, at any tempo. A new `run` starts at `from`; the same run with other blocks carries on in the block it's in. The saved state remembers the block (`keepBlock`), so a restart comes back to it, at its beginning. A cue or a scene tapped on the local page ends the playlist. A running playlist does not hold back an update (`Link.Busy`): one that plays all week as background would mean no updates ever, and a show already holds them back.
+
 Different on purpose: after a restart the main picture comes back (the Python app forgets it and shows Noise); the Python app's test mode for its own window isn't here; a paused show really stops (in Python, patterns in Beat sync's areas keep moving); the main picture isn't drawn when no zone shows it.
 
 ## Speed

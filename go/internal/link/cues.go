@@ -125,7 +125,7 @@ func texts(in []string) []any {
 func (l *Link) stopPilot() {
 	l.eng.SetAutopilot(engine.Autopilot{})
 	if l.state != nil {
-		l.state.Autopilot = nil
+		l.state.Autopilot, l.state.Playlist = nil, nil
 	}
 }
 

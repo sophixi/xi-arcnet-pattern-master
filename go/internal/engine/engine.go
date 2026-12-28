@@ -89,6 +89,19 @@ type Autopilot struct {
 	BPM    float64
 	Keep   map[string]bool // zones someone set by hand, left alone
 	Beat   *beat.Settings  // for scenes without their own
+
+	// A playlist: every one of Scenes has its own length. Stops[i] goes with Scenes[i]; nil = Loops for all of them.
+	Stops   []Stop
+	Run     string  // a new one starts at From; the same one carries on in the block it's in
+	From    string  // the block to start at, "" = the first
+	Once    bool    // stay on the last block instead of starting over
+	Seconds float64 // how long this block has been on
+}
+
+// Stop is one block of a playlist: it stays for some seconds, or for some beats of its scene's timeline.
+type Stop struct {
+	ID             string
+	Seconds, Beats float64
 }
 
 // Flash is lights held at full white: zone id -> its lights, nil = all of them.
@@ -751,6 +764,10 @@ func (e *Engine) Rejoin(z *config.Zone, sc *config.Scene, seconds float64) bool 
 
 // SetAutopilot starts it, or with no scenes stops it. New settings for the same scenes carry on where it was.
 func (e *Engine) SetAutopilot(a Autopilot) {
+	if a.Stops != nil {
+		e.setPlaylist(a)
+		return
+	}
 	a.Scenes = slices.DeleteFunc(slices.Clone(a.Scenes), func(id string) bool { return e.Scene(id) == nil })
 	if len(a.Scenes) == 0 {
 		e.Autopilot = nil
@@ -758,12 +775,72 @@ func (e *Engine) SetAutopilot(a Autopilot) {
 	}
 	a.Index, a.Beats = 0, 0
 	a.Loops, a.BPM = min(max(a.Loops, 1), config.MaxLoops), min(max(a.BPM, 30), 300)
-	if was := e.Autopilot; was != nil {
+	if was := e.Autopilot; was != nil && was.Stops == nil {
 		if i := slices.Index(a.Scenes, was.Scenes[was.Index]); i >= 0 {
 			a.Index, a.Beats = i, was.Beats
 		}
 	}
 	e.Autopilot = &a
+}
+
+func (e *Engine) setPlaylist(a Autopilot) {
+	scenes, stops := a.Scenes, a.Stops
+	a.Scenes, a.Stops = []string{}, []Stop{}
+	for i, s := range stops[:min(len(stops), len(scenes))] {
+		if e.Scene(scenes[i]) != nil && (s.Seconds > 0 || s.Beats > 0) {
+			a.Scenes, a.Stops = append(a.Scenes, scenes[i]), append(a.Stops, s)
+		}
+	}
+	if len(a.Stops) == 0 {
+		e.Autopilot = nil
+		return
+	}
+	at := func(id string) int { return slices.IndexFunc(a.Stops, func(s Stop) bool { return s.ID == id }) }
+	a.Index, a.Seconds = max(0, at(a.From)), 0
+	if was := e.Autopilot; was != nil && was.Stops != nil && was.Run == a.Run {
+		if i := at(was.Stops[was.Index].ID); i >= 0 {
+			a.Index = i
+			if a.Scenes[i] == was.Scenes[was.Index] {
+				a.Seconds = was.Seconds
+			}
+		} else {
+			a.Index = min(was.Index, len(a.Stops)-1) // its block was taken out: on with what's there now
+		}
+	}
+	e.Autopilot = &a
+}
+
+// BlockTime is how long the playlist's block has been on: seconds, or beats for one that counts them.
+func (e *Engine) BlockTime() float64 {
+	a := e.Autopilot
+	if a == nil || a.Stops == nil {
+		return 0
+	}
+	if a.Stops[a.Index].Seconds > 0 {
+		return a.Seconds
+	}
+	// on the scene's own clock, so a block ends exactly where its timeline does
+	return max(0, (e.beatClock-e.sceneStart)*beat.MotionBPM/60)
+}
+
+func (e *Engine) runPlaylist(dt float64) {
+	a := e.Autopilot
+	a.Seconds += dt
+	s := a.Stops[a.Index]
+	long := s.Seconds
+	if long <= 0 {
+		long = s.Beats
+	}
+	over := e.BlockTime() - long
+	if over < -1e-6 || a.Once && a.Index == len(a.Stops)-1 {
+		return
+	}
+	a.Index = (a.Index + 1) % len(a.Stops)
+	a.Seconds = 0
+	if s.Seconds > 0 {
+		a.Seconds = max(0, over) // a list of times stays on time
+	}
+	e.ApplyScene(a.Scenes[a.Index], nil, a.Keep, a.Beat)
 }
 
 // AutopilotStep is the scene Autopilot is on after so many beats of scene number index, and the beats it has had.
@@ -784,6 +861,10 @@ func (e *Engine) runAutopilot(dt float64) {
 	e.pilotPos = pos
 	a := e.Autopilot
 	if a == nil {
+		return
+	}
+	if a.Stops != nil {
+		e.runPlaylist(dt)
 		return
 	}
 	beats, heard := moved(before, pos)
