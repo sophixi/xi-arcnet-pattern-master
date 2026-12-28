@@ -38,13 +38,13 @@ func Open(path string) (c *Config, note string) {
 func copyFile(from, to string) error {
 	b, err := os.ReadFile(from)
 	if err == nil {
-		err = writeFile(to, b)
+		err = WriteFile(to, b)
 	}
 	return err
 }
 
-// writeFile writes beside the file and swaps, so it's always whole.
-func writeFile(path string, b []byte) error {
+// WriteFile writes beside the file and swaps, so it's always whole.
+func WriteFile(path string, b []byte) error {
 	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) // the XI Booking key is in it
 	if err != nil {
@@ -73,5 +73,5 @@ func (c *Config) Save(path string) error {
 	if err != nil {
 		return err
 	}
-	return writeFile(path, b)
+	return WriteFile(path, b)
 }

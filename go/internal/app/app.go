@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/beat"
 	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/boxes"
 	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/config"
 	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/engine"
@@ -39,6 +40,12 @@ type Options struct {
 
 // ErrRestart is what Run returns to be started again at once, as a new version.
 var ErrRestart = errors.New("start again")
+
+// djs is what's known about the DJ's players.
+type djs struct {
+	*beat.Booth
+	*beat.Decks
+}
 
 type nowhere struct{}
 
@@ -123,8 +130,13 @@ func (a *App) Run(stop <-chan struct{}) error {
 	defer a.eng.Close()
 	watcher := boxes.New()
 	helpers.Go(func() { watcher.Run(quit) })
+	booth := beat.NewBooth(beat.NewDecks(a.eng.Tracker.Clock))
+	players := djs{booth, booth.Decks}
+	a.eng.Tracker.Also = booth.Decks.Beat
 	helpers.Go(func() { a.eng.Tracker.Listen(quit) })
+	helpers.Go(func() { booth.Run(quit) })
 	a.link = link.New(a.eng, watcher, a.Version)
+	a.link.Hear(players)
 	defer a.link.Stop()
 	a.updates = newUpdates(a)
 	if a.Pages {

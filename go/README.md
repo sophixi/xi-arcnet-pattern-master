@@ -1,14 +1,14 @@
 # XI Pattern Master in Go
 
-The lighting PC's app, rewritten to run many more zones and to need nothing done at the PC. **Not on the venue PC yet:** the Python app in the folder above still runs the lights.
+The lighting PC's app, rewritten to run many more zones and to need nothing done at the PC. It has run the venue's lights since Dec 28; the Python app in the folder above is the fallback.
 
 ## Stages
 
 1. **Engine (done):** patterns, colours, zones, fades, scenes, timelines, single lights, venue-wide patterns, Beat sync, Autopilot, Flash, tests, the aim pad, and Art-Net out.
 2. **XI Booking link (done):** pairing, sync, instant updates (Pusher), Boxes & zones edits, box health, Find boxes, the live channel view, the local backup page, and stepping aside for a console.
-3. **Service (done, not tried on the venue PC):** starts with the PC, restarts itself, updates when nothing is going on, goes back to the last good version by itself, an installer.
-4. **Try-out** on the venue PC, then the switch, when Sophi says. XI Booking's new Lighting section (its branch `claude/project-thread-71uo4i`) goes live together with it.
-5. **Song light shows:** playing XI Library's show for the track a CDJ plays. Rules: XI Booking's `src/lib/lighting-songs.ts`. Not started; `knows` in `internal/link/status.go` doesn't list "songs" until it works.
+3. **Service (done):** starts with the PC, restarts itself, updates when nothing is going on, goes back to the last good version by itself, an installer.
+4. **Try-out (Dec 28):** installed on the venue PC, together with XI Booking's new Lighting section.
+5. **Song light shows (done, not tried with real CDJs or on the lights):** see below.
 
 ## On the PC
 
@@ -30,6 +30,24 @@ Two senders on one box make the lights flicker, so while a console is on the lig
 
 A phone app that looks for Art-Net boxes counts as a console too: it can't be told apart. sACN consoles only show in the second way. Not tried with a real console yet. Hand over in XI Booking still stops everything until Take back, and wins.
 
+## Song light shows
+
+XI Booking keeps the shows (its `src/lib/lighting-songs.ts` has the format). This PC keeps a copy of all of them in `songs`, so they play without internet. A show takes over the areas it has a lane for; the scene carries on underneath and comes back after it. Zones in `songs.stayOut` take no part. What shows at a beat is worked out from the beat alone (`internal/song`, `internal/engine/song.go`).
+
+- **By hand:** `songs.play` in the sync {id, songId, beat, sinceMs, bpm}: that beat was that long ago, at that tempo (0 = the song's own). A new `id` for every start and every correction. Wins over the players.
+- **By the players** (`songs.on`): the track's id on its stick, looked up in XI Booking's list of sticks. The song that leads is the one on air, then the tempo master, then the one followed so far. It isn't used when its tempo is more than 3% from the show's.
+- **Which id:** a CDJ-3000X says the id from the stick's newer library (`plusId`), the others `trackId`. The two counts overlap, so never try one after the other.
+- The report has `songs` {songId, byHand, deck, missing, problem, players: [{deck, model, firmware}]}.
+
+Players only say what they play to devices on their own network, so `internal/beat/booth.go` joins it as "XI lights", number 7 to 15. It never controls a player. It joins only:
+
+- while songs are on in XI Booking, and
+- when a CDJ-900, 2000 or 3000, an XDJ-1000 or an XDJ-XZ is there. **Never with an XDJ-RX or RX2 on the network** (10 minutes of silence after one was heard): Beat Link's makers have reports of both crashing when a program joins. The venue has an RX2. Until it joins it sends nothing at all.
+
+AlphaTheta has started to encrypt the players' network. An updated CDJ-3000X may ask on its screen about an "Unencrypted connection" when this PC joins, so turn songs on before the doors, not in the middle of a set. Whether an updated player still says what it plays in a readable way isn't known; `problem` says when one doesn't. The beats for Beat sync may be affected too.
+
+`internal/engine/song_test.go` checks the lights against XI Booking's preview; `testdata/song-parity.mts` says how to write its numbers again.
+
 ## Where things are
 
 | Folder | What |
@@ -43,7 +61,8 @@ A phone app that looks for Art-Net boxes counts as a console too: it can't be to
 | `internal/engine` | `Tick(dt)`: draws every zone (on all processor cores) and sends it. `engine.go` time, looks and scenes; `draw.go` zones; `layout.go` where lights hang; `output.go` channel values; `source.go` pictures and video. |
 | `internal/patterns` | The 58 patterns and the colours. |
 | `internal/config` | The settings file, checked field by field. |
-| `internal/beat` | The DJ booth's beat. |
+| `internal/beat` | The DJ booth: its beat, and what the players play. |
+| `internal/song` | A song's light show: what's on at a beat. |
 | `internal/img`, `internal/rng` | The parts of OpenCV and numpy the Python app uses, giving the same numbers. |
 
 Video is played by `ffmpeg` in its own process. The installer brings it.

@@ -37,6 +37,7 @@ func (l *Link) apply(first bool) {
 		}
 	}
 	l.applyMoment(s)
+	l.applySongs(s.Songs)
 	if s.Claim > cfg.LinkClaim { // someone pressed Take back control
 		cfg.LinkClaim = s.Claim
 		l.Mode = Remote
