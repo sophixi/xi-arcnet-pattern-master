@@ -2,7 +2,8 @@
 // Ableton Link (ableton.go), which only this version has.
 //
 // CDJs send a packet on UDP port 50001 at the start of every beat: the track's BPM, the pitch fader and the beat's place
-// in the bar (layout from Deep Symmetry's Beat Link). This only listens, so it never joins the DJ network as a player.
+// in the bar (layout from Deep Symmetry's Beat Link). Hearing beats takes only listening;
+// Booth joins the DJ's network, for song light shows.
 package beat
 
 import (
@@ -108,6 +109,7 @@ func parse(b []byte) (packet, bool) {
 // Tracker follows the first deck that plays until it's been silent a while. Clock is in seconds.
 type Tracker struct {
 	Clock func() float64
+	Also  func([]byte) // gets every packet too, nil = nobody
 
 	mu      sync.Mutex
 	nudge   float64 // seconds; more than 0 = lights later
@@ -307,5 +309,8 @@ func (t *Tracker) hear(conn *net.UDPConn, stop <-chan struct{}) {
 			return
 		}
 		t.Feed(buf[:n])
+		if t.Also != nil {
+			t.Also(buf[:n])
+		}
 	}
 }

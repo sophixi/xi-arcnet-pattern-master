@@ -18,6 +18,7 @@ const (
 	timeout         = 8 * time.Second
 	downloadTimeout = 2 * time.Minute
 	maxAnswer       = 16 << 20
+	maxSongs        = 64 << 20 // sticks can have 20,000 tracks
 )
 
 // errUnknownKey: XI Booking no longer knows this PC.
@@ -34,6 +35,8 @@ type server interface {
 	sync(token, known string) (*State, error)
 	post(token string, body any) error
 	media(token, file string) ([]byte, error)
+	songs(token string) ([]byte, error)    // the list of song light shows
+	song(token, id string) ([]byte, error) // one of them
 	sign(token, socket, channel string) (string, error)
 	clock() (at time.Time, heard time.Time) // its last answer's time, and when that was here; zero = none yet
 }
@@ -126,6 +129,14 @@ func (w *web) post(token string, body any) error {
 
 func (w *web) media(token, file string) ([]byte, error) {
 	return w.do("GET", mediaPath+"?file="+url.QueryEscape(file), token, nil, downloadTimeout, maxMedia)
+}
+
+func (w *web) songs(token string) ([]byte, error) {
+	return w.do("GET", songsPath, token, nil, downloadTimeout, maxSongs)
+}
+
+func (w *web) song(token, id string) ([]byte, error) {
+	return w.do("GET", songsPath+"?songId="+url.QueryEscape(id), token, nil, timeout, maxAnswer)
 }
 
 func (w *web) sign(token, socket, channel string) (string, error) {

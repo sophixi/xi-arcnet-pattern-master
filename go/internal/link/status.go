@@ -13,7 +13,7 @@ import (
 )
 
 // knows is what this version can do, for XI Booking to say "update the lighting PC first" instead of trying.
-var knows = []string{"timeline", "wide", "lights", "flash", "autopilot", "channels", "handover", "consoles", "tempo"}
+var knows = []string{"timeline", "wide", "lights", "flash", "autopilot", "channels", "handover", "consoles", "tempo", "songs", "songplay"}
 
 // XI Booking reads this much and no more (its src/lib/lighting.ts MAX_ZONES and MAX_MEDIA, and the route's MAX_BODY).
 const (
@@ -48,8 +48,9 @@ type status struct {
 		Connected bool   `json:"connected"`
 		Since     string `json:"since"`
 	} `json:"push"`
-	LocalURL string `json:"localUrl"`
-	Problem  string `json:"problem"` // the one thing most worth knowing, "" = all is well
+	Songs    songStatus `json:"songs"`
+	LocalURL string     `json:"localUrl"`
+	Problem  string     `json:"problem"` // the one thing most worth knowing, "" = all is well
 	Applied  struct {
 		Version int `json:"version"`
 	} `json:"applied"`
@@ -101,7 +102,7 @@ type localScene struct {
 func (l *Link) status() *status {
 	e, cfg := l.eng, l.eng.Cfg
 	s := &status{Mode: l.Mode, AppVersion: l.version, Knows: knows, FPS: int(math.Round(l.FPS)), SceneID: cfg.CurrentScene,
-		Blackout: e.Blackout, Zones: []zoneStatus{}, Consoles: []consoleStatus{}, LocalURL: l.LocalURL, Problem: cut(l.Problem, 200), SetupDone: append([]string{}, cfg.SetupDone...),
+		Blackout: e.Blackout, Zones: []zoneStatus{}, Consoles: []consoleStatus{}, Songs: l.songs.now, LocalURL: l.LocalURL, Problem: cut(l.Problem, 200), SetupDone: append([]string{}, cfg.SetupDone...),
 		Settings: cfg.Settings(), Addresses: l.addresses[:min(len(l.addresses), 8)], Scan: l.scan,
 		boxIPs: l.boxIPs(), folder: e.MediaDir()}
 	if s.Addresses == nil {

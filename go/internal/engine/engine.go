@@ -50,6 +50,7 @@ type Engine struct {
 	Away             map[string]bool        // boxes a console has by itself: send nothing to these
 	Venue            map[string]*config.Map // zone id -> its lights on the grid the whole venue shares
 	Autopilot        *Autopilot
+	Song             *Song // a song's light show, over the scene. nil = none
 	Flash            *Flash
 	Test             *Test
 	Aim              *Aim
@@ -68,6 +69,7 @@ type Engine struct {
 	beatPos     *float64
 	pilotPos    *float64
 	sceneStart  float64
+	songs       songState
 	watchNext   float64
 	wide        []*wideSource
 	badMedia    sync.Map // path -> when to try it again
@@ -126,6 +128,7 @@ type zoneState struct {
 	started  float64 // beatClock when its look began, for timelines
 	relay    bool
 	sweep    float64
+	songFrom *img.Image // what it showed when a song's show began or ended, while that fades
 	grid     *img.Image
 	enc      []uint8
 	resize   img.Resizer
@@ -262,6 +265,7 @@ func (e *Engine) Tick(dt float64) {
 		e.beatClock += e.patternDt
 		e.runAutopilot(dt)
 	}
+	e.stepSong(dt)
 	e.drawMain(step)
 	if key := [2]float64{cfg.Gamma}; e.gamma.key != key {
 		e.gamma = table{key, gammaTable(cfg.Gamma)}
