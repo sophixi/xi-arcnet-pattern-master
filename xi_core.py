@@ -361,6 +361,17 @@ def turn_places(x, y, rows, cols, turn):
     return u, v, int(math.floor(ey + 0.5)) + 1, int(math.floor(ex + 0.5)) + 1
 
 
+def bar_lines(m):
+    """For patterns that run from bar to bar instead of along each bar: are the bars upright, how many steps there are
+    from one side to the other, and the step each pixel is on. Bars that hang above each other share a step."""
+    xy, bar = np.asarray(m["xy"], np.float64), np.asarray(m["at"])[:, 0]
+    size = np.array([[np.ptp(xy[bar == b, k]) for k in (0, 1)] for b in np.unique(bar)]).sum(axis=0)
+    upright = bool(size[1] * (m["rows"] - 1) > size[0] * (m["cols"] - 1))
+    k = 0 if upright else 1
+    n = int(math.floor(((m["cols"], m["rows"])[k] - 1) / max(1.0, m["gap"][k]) + 0.5)) + 1
+    return upright, n, nearest_cell(xy[:, k], n)
+
+
 def nearest_cell(v, n):
     return np.floor(np.asarray(v, np.float64) * (n - 1) + 0.5).astype(int)
 
@@ -1434,6 +1445,7 @@ class Engine:
         # what patterns' colour changes count by, the same for every zone so areas change together: seconds, and (in
         # Beat sync's areas) seconds bent to the beat, where half a second is one beat
         self.colour_clock = self.beat_clock = 0.0
+        self.bar_steps = {}       # zone id -> (its layout, bar_lines)
         self.mirrors = {}         # (zone id, mirror) -> (its layout, mirror_places)
         self.zone_src = {}        # (zone id, slot) -> (key, pattern or media source)
         self.fades = {}           # zone id -> {"from": look, "t": seconds done, "dur": seconds}
@@ -1671,6 +1683,13 @@ class Engine:
             had = self.mirrors[key] = (z["map"], mirror_places(z["map"], mirror))
         return had[1]
 
+    def lines_of(self, z):
+        """bar_lines for a zone, worked out again only when its layout changes."""
+        had = self.bar_steps.get(z["id"])
+        if had is None or had[0] is not z["map"]:
+            had = self.bar_steps[z["id"]] = (z["map"], bar_lines(z["map"]))
+        return had[1]
+
     def render_pattern(self, z, look, slot, dt):
         """render_look for a pattern: its brightness per light, then the look's colours."""
         place, turn, mirror = z.get("map"), look["turn"], look["mirror"]
@@ -1687,12 +1706,21 @@ class Engine:
                 r = np.minimum(r, z["rows"] - 1 - r) if mirror in ("ends", "both") else r
                 c = np.minimum(c, z["cols"] - 1 - c) if mirror in ("sides", "both") else c
                 x, y, unit, cell = x[r, c], y[r, c], unit[r, c], cell[r, c]
-        lines = bool(cls.along and at is not None and turn % 180 == 0)  # drawn bar by bar, along each bar
+        # On bars, a pattern that runs along them goes one of four ways (Dec 27: in between it fell to pieces on five
+        # columns of bars): 0 and 180 along every bar, 90 and 270 from bar to bar.
+        lines = bool(cls.along and at is not None)
+        way = int((turn + 45) // 90) % 4 if lines and cls.turns else 0
+        across = way % 2 == 1
         gap = tuple(place["gap"]) if place else (1.0, 1.0)
-        if lines:
+        if across:
+            upright, cols, c = self.lines_of(z)
+            c = c[self.mirrored(z, mirror)] if mirror != "none" else c
+            c = (cols - 1 - c if (way == 1) == upright else c)[None]  # clockwise: from down to left, from right to down
+            rows, r = 1, np.zeros_like(c)
+        elif lines:
             rows, cols = place["bars"], place["len"]
             r, c = at[..., 0], at[..., 1]
-            if turn == 180:
+            if way == 2:
                 r, c = rows - 1 - r, cols - 1 - c
         else:
             rows, cols = (place["rows"], place["cols"]) if place else (z["rows"], z["cols"])
@@ -1714,7 +1742,7 @@ class Engine:
         if v is None:
             p = self._zone_source(z["id"], slot, ("pattern", look["pattern"]), cls)
             p.upright = bool(place) or bool(cls.along and turn % 180)
-            p.gap, p.offset = gap, look["offset"]
+            p.gap, p.offset, p.across = gap, look["offset"], across
             p.step(self.pattern_dt if in_beat else dt, look["speed"])
             clock = p.t
             if look["reverse"] and cls.reverses:
@@ -2236,6 +2264,15 @@ def core_selftest():
             e4.set_look(0, {"mode": "pattern", "pattern": name, "turn": turn, "reverse": True, "offset": 0, "mirror": "both"})
             e4.tick(0.05)
             assert e4.zone_grids[0].shape == (1, 16, 3), name
+    # turned a quarter on bars, a pattern goes from bar to bar: every light of a bar is the same (Dec 28)
+    for name, p in xi_patterns.PATTERNS.items():
+        if p.along and p.turns:
+            for turn in (90, 225, 270):
+                e4.set_look(0, {"mode": "pattern", "pattern": name, "color": "#ffffff", "turn": turn})
+                for _ in range(4):
+                    e4.tick(0.05)
+                    g = e4.zone_grids[0][0].astype(int)
+                    assert np.ptp(g[:8], axis=0).max() == 0 and np.ptp(g[8:], axis=0).max() == 0, (name, turn)
     look = normalize_look({"turn": -90, "mirror": "x", "reverse": 1, "offset": 9})
     assert (look["turn"], look["mirror"], look["reverse"], look["offset"]) == (270, "none", False, 2.0)
     e4.set_look(0, {"mode": "pattern", "pattern": "Bounce", "color": "#ff0000"})

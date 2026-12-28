@@ -67,6 +67,14 @@ def main(path):
             for t in TIMES:
                 v = frame(kind, dict(look, pattern=name), t)[..., 0].reshape(-1)
                 out["patterns"].append({"pattern": name, "look": look, "on": kind, "t": t, "v": v[:: 11 if kind == "array" else 1].tolist()})
+    # bar patterns, from bar to bar both ways (and an angle in between, which goes to the nearest)
+    for name, cls in xi_patterns.PATTERNS.items():
+        if name in RANDOM or not cls.along:
+            continue
+        for look in ({"turn": 90}, {"turn": 270}, {"turn": 240, "mirror": "sides", "scale": 2}):
+            for t in TIMES:
+                v = frame("stage", dict(look, pattern=name), t)[..., 0].reshape(-1)
+                out["patterns"].append({"pattern": name, "look": look, "on": "stage", "t": t, "v": v.tolist()})
     three = {"pattern": "Gradient", "color": "#ff0000", "colors": ["#00ff00", "#0000ff"], "amounts": [1, 3, 2], "color2": "#101010"}
     for by in core.COLOR_BY:
         for blend in ("soft", "hard"):

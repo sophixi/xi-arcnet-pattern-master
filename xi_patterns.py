@@ -42,6 +42,8 @@ class Pattern:
     upright = False  # True: the lights hang on a wall, so "up" is up (Fire, Equalizer); False: the ceiling array
     reverses = False  # True: run with its clock backwards it's still a pattern (rings coming in, a spiral the other way)
     offset = 1.0  # how far each row runs behind the last: 0 = all together (patterns whose rows take turns)
+    turns = True  # along patterns: False = running sideways or upside down makes no difference (sparkles)
+    across = False  # True: an along pattern running from bar to bar: one row, and each cell is a whole bar
     gap = (1.0, 1.0)  # a layout's widest empty stretch between lights, across and down, in cells (1 = none)
 
     def __init__(self):
@@ -162,6 +164,19 @@ def comet(d, tail):
     return np.where(d >= 0, np.exp(-d / max(0.3, tail)), 0.0) * (d < tail * 4)
 
 
+def comet_loop(d, period, tail, across):
+    """A comet that comes round again every `period`. From bar to bar a whole bar is one step, so the next one fades in
+    as the light gets there instead of popping on."""
+    d = np.mod(d, period)
+    v = comet(d, tail)
+    return np.maximum(v, np.clip(1 - (period - d), 0, 1)) if across else v
+
+
+def pace(cols, across):
+    """From bar to bar there are far fewer steps than along a bar (16 sections): slowed down to take as long."""
+    return cols / 16 if across else 1.0
+
+
 class RowCascade(Pattern):
     """Offset stripes: a light runs along every row, each row starting a beat after the last."""
     grid = True
@@ -172,8 +187,8 @@ class RowCascade(Pattern):
         r = np.arange(rows, dtype=np.float32)[:, None]
         if self.upright:  # bars on a wall are short: a longer tail, and the next light comes in as it leaves
             tail = max(2.5, cols * 0.25) * scale
-            period = cols + tail * 2
-            return comet(np.mod(self.t * 14 - r * (period / rows) * self.offset - c, period), tail)
+            period = cols + tail * (1 if self.across else 2)
+            return comet_loop(self.t * 14 * pace(cols, self.across) - r * (period / rows) * self.offset - c, period, tail, self.across)
         tail = 2.5 * scale
         period = cols + tail * 4
         pos = np.mod(self.t * 14 - r * (period / rows) * self.offset, period)
@@ -193,7 +208,7 @@ class RowCascadeRandom(Pattern):
         c = np.arange(cols, dtype=np.float32)[None, :]
         if self.upright:  # as Row Cascade (offset)
             tail = max(2.5, cols * 0.25) * scale
-            return comet(np.mod(self.t * 14 * self.spd + self.off - c, cols + tail * 2), tail)
+            return comet_loop(self.t * 14 * pace(cols, self.across) * self.spd + self.off - c, cols + tail * (1 if self.across else 2), tail, self.across)
         tail = 2.5 * scale
         period = cols + tail * 4 + 6
         pos = np.mod(self.t * 14 * self.spd + self.off, period)
@@ -246,6 +261,7 @@ class Sparkle(Pattern):
     """Random bulbs flash and fade."""
     grid = True
     along = True
+    turns = False
 
     def __init__(self):
         super().__init__()
@@ -268,6 +284,7 @@ class Static(Pattern):
     """TV-style random static, refreshed ~12x per second at speed 1."""
     grid = True
     along = True
+    turns = False
 
     def render(self, rows, cols, scale):
         k = int(self.t * 12)
@@ -398,6 +415,7 @@ class Twinkle(Pattern):
     """Every bulb gently fades up and down on its own slow rhythm, like stars."""
     grid = True
     along = True
+    turns = False
 
     def render(self, rows, cols, scale):
         if getattr(self, "_shape", None) != (rows, cols):
@@ -424,7 +442,7 @@ class TheaterChase(Pattern):
     def render(self, rows, cols, scale):
         r, c = _snake_order(rows, cols)
         gap = max(2, int(round(3 * scale)))
-        step = int(self.t * 8)
+        step = int(self.t * 8 * pace(cols, self.across))
         on = ((np.arange(rows * cols) + step) % gap) == 0
         g = np.zeros((rows, cols), np.float32)
         g[r, c] = on
@@ -440,9 +458,12 @@ class Snake(Pattern):
         n = rows * cols
         r, c = _snake_order(rows, cols)
         tail = (max(4.0, n * 0.06) if self.upright else 4.0) * scale
+        g = np.zeros((rows, cols), np.float32)
+        if self.across:
+            g[r, c] = comet_loop(self.t * 14 * pace(cols, True) - np.arange(n), n + tail, tail, True)
+            return g
         head = (self.t * 20 * tail / (4 * scale)) % (n + 10)
         d = head - np.arange(n)
-        g = np.zeros((rows, cols), np.float32)
         g[r, c] = comet(d, tail)
         return g
 
@@ -624,7 +645,7 @@ class Crossfire(Pattern):
         pos = np.mod(self.t * 0.6, 1) * period
 
         def run(at):  # wraps, so a tail is still leaving as the next light comes in
-            return comet(np.mod(pos - at, period), tail)
+            return comet_loop(pos - at, period, tail, self.across)
         if rows == 1:
             return np.maximum(run(c), run(cols - 1 - c))
         return run(np.where(r % 2 == 1, cols - 1 - c, np.broadcast_to(c, (rows, cols))))
