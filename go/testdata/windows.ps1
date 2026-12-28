@@ -77,6 +77,8 @@ foreach ($start in $true, $false) {
   if (Get-ItemProperty $run "XI Pattern Master" -ErrorAction SilentlyContinue) { throw "the old app still starts with the PC" }
   if (-not (Test-Path "$root\media\note.txt")) { throw "the media wasn't copied" }
   if (-not (Test-Path "$old\xi_config.json")) { throw "the old settings are gone" }
+  & $exe uninstall
+  Until "and take it off again" { -not (Get-Service XILighting -ErrorAction SilentlyContinue) -and -not (Player) }
 }
 # an open old app without settings: nothing may change
 Move-Item "$old\xi_config.json" "$old\kept.json"
@@ -85,6 +87,6 @@ $env:XI_AS_PERSON = "1"
 & $person
 if (-not $LASTEXITCODE -or $app.HasExited) { throw "it went on without the old settings" }
 Remove-Item Env:XI_AS_PERSON
+if (Get-Service XILighting -ErrorAction SilentlyContinue) { throw "it was installed without the old settings" }
 Stop-Process -Id $app.Id -Force
-& $exe uninstall
 exit 0
