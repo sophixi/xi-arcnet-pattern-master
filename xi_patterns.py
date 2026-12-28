@@ -904,9 +904,17 @@ def colour_lights(v, look, x, y, unit, cell, t):
     colors (more of them), amounts (each one's share), color2 (the background, where the pattern is dark), colorBy
     (where each colour shows), colorEvery (seconds between changes, 0 = still) and colorBlend. x, y: each light's place 0-1;
     unit: its bar; cell: any number of its own; t: the colour clock in seconds. Returns ... x 3 in the palette's own
-    channel order. XI Booking's src/lib/lighting-colours.ts is the same in TypeScript: change one, change both."""
+    channel order. low and high (0-1): the pattern's darkest and brightest; above 0 it never goes dark: each light
+    holds its own colour at `low`, or a background that isn't black does. XI Booking's src/lib/lighting-colours.ts is the same in TypeScript: change one, change both."""
     pal, bg = np.asarray(look["pal"], np.float64), np.asarray(look["bg"], np.float64)
     v = np.clip(np.asarray(v, np.float64), 0, 1)
+    low, high = look.get("low", 0.0), look.get("high", 1.0)
+    floor = low / high if high > 0 else 0.0
+
+    def held(c, k):
+        """Colour c where the pattern is at brightness k, over what shows where it's dark."""
+        dark = c * floor if not bg.any() else bg * max(1.0, floor * 255 / bg.max())
+        return (dark + (c - dark) * k[..., None]) * high
     n = len(pal)
     amounts = np.asarray(look["amounts"], np.float64)
     w = amounts / amounts.sum()
@@ -914,11 +922,10 @@ def colour_lights(v, look, x, y, unit, cell, t):
     if n == 1 or by == "brightness":
         if n > 1 and not soft:
             c = pick_hard(pal[::-1], w[::-1], v, False)
-            k = np.minimum(1.0, v * 4)[..., None]
-            return bg + (c - bg) * k
+            return held(c, np.minimum(1.0, v * 4))
         stops = np.concatenate([[0.0], np.cumsum(w[::-1])])
-        cols = np.concatenate([bg[None], pal[::-1]])
-        return np.stack([np.interp(v, stops, cols[:, k]) for k in range(3)], axis=-1)
+        cols = np.concatenate([pal[-1:], pal[::-1]])  # up to the first share, the lowest colour comes up from the dark
+        return held(np.stack([np.interp(v, stops, cols[:, k]) for k in range(3)], axis=-1), np.minimum(1.0, v / stops[1]))
     step = t / every if every > 0 else 0.0
     if by in ("across", "up"):
         u = (np.asarray(x, np.float64) if by == "across" else 1 - np.asarray(y, np.float64)) - step / n
@@ -939,7 +946,7 @@ def colour_lights(v, look, x, y, unit, cell, t):
         c = at(k0)
         if f > 0:
             c = c + (at(k0 + 1) - c) * f
-    return bg + (c - bg) * v[..., None]
+    return held(c, v)
 
 
 PATTERNS = {
