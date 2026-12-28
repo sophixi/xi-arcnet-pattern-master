@@ -45,6 +45,7 @@ jobs:
           cache-dependency-path: go/go.sum
       - run: go test ./internal/app ./internal/beat ./internal/boxes ./internal/config ./internal/keeper ./internal/link ./internal/page ./internal/update
       - run: go build -ldflags "-X main.version=1111111" -o xi-lighting.exe ./cmd/xi-lighting
+      - run: go test -c -o person.exe ./cmd/xi-lighting
       - name: Install it, break it, take it off
         shell: pwsh
         run: ./testdata/windows.ps1

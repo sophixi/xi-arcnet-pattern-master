@@ -51,8 +51,12 @@ func install(root, old string) error {
 
 func installAsPerson(root, old string) error {
 	started := startedAtLogin()
+	file, open := app.OldApp()
 	if old == "" {
-		old = oldFolder(started)
+		old = oldFolder(started, file)
+	}
+	if old == "" && open {
+		return errors.New("the old Pattern Master is open, but its settings weren't found. Put this file in its folder and open it from there. Nothing was changed")
 	}
 	if old == "" {
 		fmt.Println("The old Pattern Master wasn't found, so this starts without its settings. You'll connect it to XI Booking after.")
@@ -100,9 +104,13 @@ func startedAtLogin() string {
 	return v
 }
 
-// oldFolder is where the Python app keeps its settings: `"C:\...\XI Pattern Master.exe" --minimized`, or this folder.
-func oldFolder(started string) string {
+// oldFolder is where the Python app keeps its settings: the folder it's open from now, the one it starts from with the
+// PC (`"C:\...\XI Pattern Master.exe" --minimized`), or this one.
+func oldFolder(started, open string) string {
 	var folders []string
+	if open != "" {
+		folders = append(folders, filepath.Dir(open))
+	}
 	if _, rest, ok := strings.Cut(started, `"`); ok {
 		exe, _, _ := strings.Cut(rest, `"`)
 		folders = append(folders, filepath.Dir(exe))

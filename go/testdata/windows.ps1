@@ -58,3 +58,35 @@ Until "a second install works" { State }
 if ($LASTEXITCODE) { throw "uninstall failed" }
 Until "it's gone" { -not (Get-Service XILighting -ErrorAction SilentlyContinue) -and -not (Player) }
 Get-Content "$root\lighting.log"
+
+# The half a person runs, twice: with the old app set to start with the PC, and with only its window open
+$person = "$PWD\person.exe"
+$run = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+if (-not (Test-Path $run)) { New-Item $run -Force | Out-Null }
+foreach ($start in $true, $false) {
+  Remove-Item $root -Recurse -Force
+  $app = Start-Process "$old\XI Pattern Master.exe" -ArgumentList "-n 90 127.0.0.1" -PassThru
+  if ($start) { Set-ItemProperty $run "XI Pattern Master" "`"$old\XI Pattern Master.exe`" --minimized" }
+  $env:XI_AS_PERSON = "1"
+  & $person
+  $code = $LASTEXITCODE
+  Remove-Item Env:XI_AS_PERSON
+  if ($code) { throw "the person's half failed (at startup: $start)" }
+  Until "a person can install it (old app at startup: $start)" { $s = State; $s -and -not $s.problem -and $s.boxes[0].ip -eq "127.0.0.1" }
+  if (-not $app.HasExited) { throw "the old app is still open" }
+  if (Get-ItemProperty $run "XI Pattern Master" -ErrorAction SilentlyContinue) { throw "the old app still starts with the PC" }
+  if (-not (Test-Path "$root\media\note.txt")) { throw "the media wasn't copied" }
+  if (-not (Test-Path "$old\xi_config.json")) { throw "the old settings are gone" }
+  & $exe uninstall
+  Until "and take it off again" { -not (Get-Service XILighting -ErrorAction SilentlyContinue) -and -not (Player) }
+}
+# an open old app without settings: nothing may change
+Move-Item "$old\xi_config.json" "$old\kept.json"
+$app = Start-Process "$old\XI Pattern Master.exe" -ArgumentList "-n 60 127.0.0.1" -PassThru
+$env:XI_AS_PERSON = "1"
+& $person
+if (-not $LASTEXITCODE -or $app.HasExited) { throw "it went on without the old settings" }
+Remove-Item Env:XI_AS_PERSON
+if (Get-Service XILighting -ErrorAction SilentlyContinue) { throw "it was installed without the old settings" }
+Stop-Process -Id $app.Id -Force
+exit 0
