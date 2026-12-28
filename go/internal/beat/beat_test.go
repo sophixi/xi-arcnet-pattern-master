@@ -39,7 +39,7 @@ func TestTappedTempo(t *testing.T) {
 	}
 	now += 0.25
 	phase(false, 0.5, true) // a deck wins
-	now += noBeatAfter // and the tap is back once it's silent
+	now += noBeatAfter      // and the tap is back once it's silent
 	since := (now - 99.9) / 0.4
 	phase(false, since-math.Floor(since), true)
 	if heard, _, _ := tr.Heard(); heard {
