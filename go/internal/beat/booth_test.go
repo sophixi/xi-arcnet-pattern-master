@@ -27,8 +27,8 @@ func TestJoinsTheBooth(t *testing.T) {
 	b := NewBooth(d)
 	announce, update := udp(), udp()
 	b.hear, b.tell = [2]int{free(), free()}, [2]int{port(announce), port(update)}
-	b.near = func(net.IP) (home, bool) {
-		return home{net.IPv4(127, 0, 0, 9).To4(), net.IPv4(127, 0, 0, 1).To4(), net.HardwareAddr{1, 2, 3, 4, 5, 6}}, true
+	b.near = func(net.IP) (pcAddress, bool) {
+		return pcAddress{net.IPv4(127, 0, 0, 9).To4(), net.IPv4(127, 0, 0, 1).To4(), net.HardwareAddr{1, 2, 3, 4, 5, 6}}, true
 	}
 	b.Follow(true)
 	stop, done := make(chan struct{}), make(chan struct{})
@@ -116,8 +116,8 @@ func TestStaysSilentForOtherPlayers(t *testing.T) {
 		b := NewBooth(NewDecks(func() float64 { return 0 }))
 		port := hears.LocalAddr().(*net.UDPAddr).Port
 		b.tell = [2]int{port, port}
-		b.near = func(net.IP) (home, bool) {
-			return home{net.IPv4(127, 0, 0, 9).To4(), net.IPv4(127, 0, 0, 1).To4(), net.HardwareAddr{1, 2, 3, 4, 5, 6}}, true
+		b.near = func(net.IP) (pcAddress, bool) {
+			return pcAddress{net.IPv4(127, 0, 0, 9).To4(), net.IPv4(127, 0, 0, 1).To4(), net.HardwareAddr{1, 2, 3, 4, 5, 6}}, true
 		}
 		v := &visit{Booth: b, out: out, devices: map[int]device{}, refused: map[int]bool{}, asked: map[Slot]time.Time{}}
 		now := time.Now()

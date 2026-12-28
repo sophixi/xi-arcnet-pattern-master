@@ -135,6 +135,7 @@ func (a *App) Run(stop <-chan struct{}) error {
 	a.eng.Tracker.Also = booth.Decks.Beat
 	helpers.Go(func() { a.eng.Tracker.Listen(quit) })
 	helpers.Go(func() { booth.Run(quit) })
+	helpers.Go(func() { a.eng.Tracker.ListenAbleton(quit) })
 	a.link = link.New(a.eng, watcher, a.Version)
 	a.link.Hear(players)
 	defer a.link.Stop()

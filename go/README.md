@@ -17,7 +17,7 @@ The lighting PC's app, rewritten to run many more zones and to need nothing done
 - **How it's doing:** the **XI Lighting** shortcut on the desktop, `http://127.0.0.1:8786` (only on the PC itself). The code to connect to XI Booking shows there.
 - Everything is in `C:\ProgramData\XI Lighting`: `xi_config.json`, `media`, `lighting.log`, `versions`. The Windows service `XILighting` runs as LocalService.
 - The service is the **keeper** (`internal/keeper`): it runs `xi-lighting run` as a program of its own and starts it again when it stops or is silent for 15 s. A new version is on trial for 10 minutes; if it stops twice in that time the one before comes back and the bad one is never installed again. Updates never replace the keeper: to change that, run the installer again.
-- **Updates:** `go-release.yml` publishes every push to main that touches `go/`. The PC looks at `update_hour` and when asked from XI Booking, checks the file against GitHub's checksum, has it test itself, and waits while `Link.Busy` gives a reason: a show (`showUntil` in the sync), a DJ heard, a cue within 15 minutes, a test. The lights hold their look meanwhile.
+- **Updates:** `go-release.yml` publishes every push to main that touches `go/`. The PC looks at `update_hour` and when asked from XI Booking, checks the file against GitHub's checksum, has it test itself, and waits while `Link.Busy` gives a reason: a show (`showUntil` in the sync), music heard, a cue within 15 minutes, a test. The lights hold their look meanwhile.
 
 ## Consoles
 
@@ -48,6 +48,17 @@ AlphaTheta has started to encrypt the players' network. An updated CDJ-3000X may
 
 `internal/engine/song_test.go` checks the lights against XI Booking's preview; `testdata/song-parity.mts` says how to write its numbers again.
 
+## Ableton
+
+Beat sync, patterns, timelines and Autopilot follow a performer's Ableton Live the way they follow a CDJ (`internal/beat/ableton.go`; Sophi, Dec 28). It hears **Ableton Link**, which Traktor, Serato, djay and many phone apps speak too. Only here, not in Python.
+
+- It listens on UDP 20808 (multicast 224.76.78.75) on every network port and asks one laptop of each session for the session's clock. It never joins, so it can't change a performer's tempo, and Live's Link number doesn't count it.
+- **Start Stop Sync** on in Live: the lights follow while Live plays. Off: Link has a tempo but nobody knows whether anything plays, so the lights follow as long as the laptop is there.
+- A CDJ and Ableton at once: whoever played first keeps the lights until they stop. A laptop without Start Stop Sync gives way to a CDJ. Ableton goes before a tapped tempo.
+- The status report says deck 0 for Ableton.
+- **The PC's firewall lets it in only after the installer has run again** (`openFirewall`; updates can't change that). The laptop must be on a network the PC is on, not the guest Wi-Fi.
+- Checked against Ableton's own library (Python package LinkPython-extern) on one machine: within 0.2 ms, through tempo changes, start and stop. Not tried with Live itself or over Wi-Fi yet.
+
 ## Where things are
 
 | Folder | What |
@@ -61,7 +72,7 @@ AlphaTheta has started to encrypt the players' network. An updated CDJ-3000X may
 | `internal/engine` | `Tick(dt)`: draws every zone (on all processor cores) and sends it. `engine.go` time, looks and scenes; `draw.go` zones; `layout.go` where lights hang; `output.go` channel values; `source.go` pictures and video. |
 | `internal/patterns` | The 58 patterns and the colours. |
 | `internal/config` | The settings file, checked field by field. |
-| `internal/beat` | The DJ booth: its beat, and what the players play. |
+| `internal/beat` | The DJ booth: its beat, what the players play, and a performer's Ableton. |
 | `internal/song` | A song's light show: what's on at a beat. |
 | `internal/img`, `internal/rng` | The parts of OpenCV and numpy the Python app uses, giving the same numbers. |
 

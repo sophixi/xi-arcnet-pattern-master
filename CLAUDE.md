@@ -36,6 +36,7 @@ Sophi asked for the PC app in Go: a background service that starts with the PC, 
 
 - **A Python change to patterns, looks, colours or output goes into Go too**, then record the Python app again and run the comparison (go/README.md). Until the switch, Python is right when they differ.
 - `build-exe.yml` ignores `go/**`, `.md` files and the workflows: a push with only those doesn't publish an exe. To publish after changing only a workflow, start it by hand (Actions → Build Windows EXE).
+- **Ableton** (Dec 28): the Go version also follows a performer's Ableton Live over Ableton Link (go/README.md, Ableton). The Python app doesn't.
 - `go-release.yml` publishes the Go version to its own release, `xi-lighting`, on every push to main that touches `go/`. PCs with the Go version install it by themselves; the Python app never sees it.
 
 ## Frame pipeline (`Engine.tick(dt)`)

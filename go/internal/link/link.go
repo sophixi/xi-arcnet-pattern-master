@@ -459,8 +459,8 @@ func (l *Link) Busy() string {
 			return "a show is on until " + t.Local().Format("3:04 PM")
 		}
 	}
-	if heard, _, _ := l.eng.Tracker.Heard(); heard {
-		return "a DJ is playing"
+	if l.eng.Tracker.Performing() {
+		return "music is playing"
 	}
 	if l.eng.Song != nil {
 		return "a song light show is on"

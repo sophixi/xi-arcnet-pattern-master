@@ -69,11 +69,11 @@ type Booth struct {
 
 	// Other ports and another way to find the network, for tests.
 	hear, tell [2]int // where it listens and sends: announcements, updates
-	near       func(player net.IP) (home, bool)
+	near       func(player net.IP) (pcAddress, bool)
 }
 
-// home is this PC on the DJ's network.
-type home struct {
+// pcAddress is this PC on the DJ's network.
+type pcAddress struct {
 	ip, all net.IP // its address, and everyone's
 	mac     net.HardwareAddr
 }
@@ -93,7 +93,7 @@ func (b *Booth) Problem() string { b.mu.Lock(); defer b.mu.Unlock(); return b.pr
 func (b *Booth) say(problem string) { b.mu.Lock(); b.problem = problem; b.mu.Unlock() }
 
 // nearest is this PC's address on the same network as a player.
-func nearest(player net.IP) (home, bool) {
+func nearest(player net.IP) (pcAddress, bool) {
 	all, _ := net.Interfaces()
 	for _, i := range all {
 		if i.Flags&net.FlagUp == 0 || len(i.HardwareAddr) != 6 {
@@ -110,10 +110,10 @@ func nearest(player net.IP) (home, bool) {
 			for k := range every {
 				every[k] = ip[k] | ^mask[k]
 			}
-			return home{ip, every, i.HardwareAddr}, true
+			return pcAddress{ip, every, i.HardwareAddr}, true
 		}
 	}
-	return home{}, false
+	return pcAddress{}, false
 }
 
 // Run listens until stop closes.
@@ -156,7 +156,7 @@ type visit struct {
 	*Booth
 	out     *net.UDPConn
 	devices map[int]device
-	home    home
+	home    pcAddress
 	number  int // ours, or the one being claimed; 0 = not there
 	step    int // packets of the claim sent so far; claimed after the last
 	refused map[int]bool
