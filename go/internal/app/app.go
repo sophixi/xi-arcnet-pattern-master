@@ -124,6 +124,7 @@ func (a *App) Run(stop <-chan struct{}) error {
 	watcher := boxes.New()
 	helpers.Go(func() { watcher.Run(quit) })
 	helpers.Go(func() { a.eng.Tracker.Listen(quit) })
+	helpers.Go(func() { a.eng.Tracker.ListenAbleton(quit) })
 	a.link = link.New(a.eng, watcher, a.Version)
 	defer a.link.Stop()
 	a.updates = newUpdates(a)
