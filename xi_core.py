@@ -22,6 +22,7 @@ import struct
 import sys
 import threading
 import time
+from types import SimpleNamespace
 import uuid
 
 import cv2
@@ -378,6 +379,7 @@ def light_units(z):
     return (z["cols"], 1) if z["rows"] == 1 else (0, 0)
 
 
+VENUE_COLUMNS = 10  # a wall pattern across the whole venue has this many columns
 VENUE = "\0venue"  # the "area" a venue-wide pattern is drawn on: no real one has this name
 
 
@@ -478,6 +480,38 @@ def bar_lines(m):
     k = 0 if upright else 1
     n = int(math.floor(((m["cols"], m["rows"])[k] - 1) / max(1.0, m["gap"][k]) + 0.5)) + 1
     return upright, n, nearest_cell(xy[:, k], n)
+
+
+def wall_places(z, rows, cols):
+    """Where every pixel is for xi_patterns.WallPattern: arrays a, y, p, k and low (rows x cols; 1 x pixels with a
+    layout) and n, the columns of bars. Bars lying flat count from left to right, as if the wall were on its side.
+    Without bars, every column of lights is a bar; in a single line of lights the middle counts as the top, the sides
+    as the bottom."""
+    m = z.get("map")
+    if m and m.get("len", 1) > 1 and m["bars"] > 1:
+        xy, at = np.asarray(m["xy"], np.float64), np.asarray(m["at"])
+        upright, n, k = bar_lines(m)
+        a, y = (xy[:, 0], xy[:, 1]) if upright else (xy[:, 1], xy[:, 0])
+        p, bar = at[:, 1] / (m["len"] - 1), at[:, 0]
+        low = np.zeros(len(p), int)
+        for b in np.unique(bar):  # one row of bars reaches past the middle: there the right half answers the left
+            on = y[bar == b]
+            low[bar == b] = a[bar == b].mean() > 0.5 if np.ptp(on) > 0.5 else on.mean() > 0.5
+        a, y, p, k, low = (v[None] for v in (a, y, p, k, low))
+    else:
+        a, y, _, _ = light_places(z, rows, cols)
+        a, y = a.astype(np.float64), y.astype(np.float64)
+        n, down = (m["cols"], m["rows"]) if m else (cols, rows)
+        if n == 1:
+            a, y, n, down = y, a, down, n
+        if z["area"] == VENUE:  # the grid is finer than the lights: one bar at a time would leave most of it dark
+            n = min(n, VENUE_COLUMNS)
+        k = nearest_cell(a, n)
+        low = (y > 0.5 if down > 1 else a > 0.5).astype(int)
+        if down == 1:
+            y = np.abs(2 * a - 1)
+        p = y
+    return {"a": a, "y": y, "p": p, "k": k, "low": low}, n
 
 
 def nearest_cell(v, n):
@@ -1568,6 +1602,7 @@ class Engine:
         # Beat sync's areas) seconds bent to the beat, where half a second is one beat
         self.colour_clock = self.beat_clock = 0.0
         self.bar_steps = {}       # zone id -> (its layout, bar_lines)
+        self.walls = {}      # wall_of: (zone id, mirror, flip) -> what it was made from, and the places
         self.mirrors = {}         # (zone id, mirror) -> (its layout, mirror_places)
         self.zone_src = {}        # (zone id, slot) -> (key, pattern or media source)
         self.fades = {}           # zone id -> {"from": look, "t": seconds done, "dur": seconds}
@@ -1930,6 +1965,27 @@ class Engine:
             had = self.bar_steps[z["id"]] = (z["map"], bar_lines(z["map"]))
         return had[1]
 
+    def wall_of(self, z, mirror, flip):
+        """What a WallPattern draws from, kept until the zone's layout or size changes."""
+        key = (z["id"], mirror, flip)
+        same = (z.get("map"), z["rows"], z["cols"])
+        had = self.walls.get(key)
+        if had is None or had[0][0] is not same[0] or had[0][1:] != same[1:]:
+            s, n = wall_places(z, z["rows"], z["cols"])
+            if mirror != "none":
+                if z.get("map"):
+                    f = self.mirrored(z, mirror)
+                    s = {name: v[:, f] for name, v in s.items()}
+                else:
+                    r, c = np.mgrid[0:z["rows"], 0:z["cols"]]
+                    r = np.minimum(r, z["rows"] - 1 - r) if mirror in ("ends", "both") else r
+                    c = np.minimum(c, z["cols"] - 1 - c) if mirror in ("sides", "both") else c
+                    s = {name: v[r, c] for name, v in s.items()}
+            if flip:
+                s.update(y=1 - s["y"], p=1 - s["p"])
+            had = self.walls[key] = (same, SimpleNamespace(**s, d=np.abs(2 * s["a"] - 1), n=n, flip=flip))
+        return had[1]
+
     def render_pattern(self, z, look, slot, dt):
         """render_look for a pattern: its brightness per light, then the look's colours."""
         place, turn, mirror = z.get("map"), look["turn"], look["mirror"]
@@ -1949,6 +2005,7 @@ class Engine:
         # On bars, a pattern that runs along them goes one of four ways (Dec 27: in between it fell to pieces on five
         # columns of bars): 0 and 180 along every bar, 90 and 270 from bar to bar.
         lines = bool(cls.along and at is not None)
+        flip = cls.wall and int((turn + 45) // 90) % 4 == 2
         way = int((turn + 45) // 90) % 4 if lines and cls.turns else 0
         across = way % 2 == 1
         gap = tuple(place["gap"]) if place else (1.0, 1.0)
@@ -1962,6 +2019,8 @@ class Engine:
             r, c = at[..., 0], at[..., 1]
             if way == 2:
                 r, c = rows - 1 - r, cols - 1 - c
+        elif cls.wall:
+            rows, cols, r, c = 0, 0, None, None  # no grid
         else:
             rows, cols = (place["rows"], place["cols"]) if place else (z["rows"], z["cols"])
             u, v = x, y
@@ -1982,8 +2041,20 @@ class Engine:
         if wide:
             shared = (look["pattern"], shared[2:])
         v = self.area_frames.get(shared) if place else None
-        if v is None:
-            p = self._wide_source(shared, look["pattern"], cls) if wide else self._zone_source(z["id"], slot, ("pattern", look["pattern"]), cls)
+        source = lambda: self._wide_source(shared, look["pattern"], cls) if wide else self._zone_source(z["id"], slot, ("pattern", look["pattern"]), cls)
+        if cls.wall:  # worked out light by light; the area shares the clock instead of a picture
+            clock = v
+            if clock is None:
+                p = source()
+                p.step(self.pattern_dt if in_beat else dt, look["speed"])
+                clock = p.t
+                if place:
+                    self.area_frames[shared] = clock
+            draw = cls.__new__(cls)
+            draw.t = clock
+            v = np.clip(draw.render(self.wall_of(z, mirror, flip), look["scale"]), 0, 1).astype(np.float32)
+        elif v is None:
+            p = source()
             p.upright = bool(place) or bool(cls.along and turn % 180)
             p.gap, p.offset, p.across = gap, look["offset"], across
             p.step(self.pattern_dt if in_beat else dt, look["speed"])
@@ -2000,7 +2071,7 @@ class Engine:
             v = np.clip(np.asarray(v, np.float32).reshape(rows, cols), 0, 1)
             if place:
                 self.area_frames[shared] = v
-        v = v[r, c]
+        v = v if cls.wall else v[r, c]
         if is_white_only(z["layout"]):
             grid = np.repeat((255 * v)[..., None], 3, axis=2)
         else:
@@ -2564,6 +2635,13 @@ def core_selftest():
                     e4.tick(0.05)
                     g = e4.zone_grids[0][0].astype(int)
                     assert np.ptp(g[:8], axis=0).max() == 0 and np.ptp(g[8:], axis=0).max() == 0, (name, turn)
+    # patterns made for the wall: whole bars are one light in the ones that light bars, a bar is never split
+    for name in ("Center Out", "Carousel", "Call and Answer", "Pillars", "Stabs"):
+        e4.set_look(0, {"mode": "pattern", "pattern": name, "color": "#ffffff"})
+        for _ in range(8):
+            e4.tick(0.05)
+            g = e4.zone_grids[0][0].astype(int)
+            assert np.ptp(g[:8], axis=0).max() == 0 and np.ptp(g[8:], axis=0).max() == 0, name
     look = normalize_look({"turn": -90, "mirror": "x", "reverse": 1, "offset": 9})
     assert (look["turn"], look["mirror"], look["reverse"], look["offset"]) == (270, "none", False, 2.0)
     e4.set_look(0, {"mode": "pattern", "pattern": "Bounce", "color": "#ff0000"})
