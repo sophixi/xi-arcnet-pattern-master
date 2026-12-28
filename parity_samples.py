@@ -49,8 +49,40 @@ def frame(kind, look, t):
     return eng.render_look(z, core.normalize_look(dict({"mode": "pattern", "color": "#ffffff"}, **look)), "cur", t)
 
 
+def venue():
+    """A venue of three areas on one grid, as XI Booking sends it: 4 rows of 8 bulbs, a row of 6 and a column of 5."""
+    xy = ([[c / 7, r / 9] for r in range(4) for c in range(8)] + [[c / 9, 0.7] for c in range(6)] + [[0.9, 0.5 + i / 8] for i in range(5)])
+    xy = [[round(x, 4), round(y, 4)] for x, y in xy]
+    bar = [i // 8 for i in range(32)] + list(range(4, 15))
+    return {"rows": 36, "cols": 48, "bars": 15, "len": 1, "gap": [6.7, 7.0], "xy": xy, "at": [[b, 0] for b in bar]}
+
+
+def wide_frame(look, t):
+    m = venue()
+    eng = core.Engine(core.normalize_config({"zones": [zone("row")]}))
+    z = eng.cfg["zones"][0]
+    z["cols"] = len(m["xy"])
+    eng.venue = core.venue_maps(dict(m, zones={z["id"]: {"xy": m["xy"], "at": m["at"]}}), [z])
+    eng.colour_clock = t
+    return eng.render_look(z, core.normalize_look(dict({"mode": "pattern", "color": "#ffffff", "wide": True}, **look)), "cur", t)
+
+
 def main(path):
-    out = {"map": stage(), "patterns": [], "colours": []}
+    out = {"map": stage(), "venue": venue(), "patterns": [], "wide": [], "colours": [], "timelines": [], "autopilot": []}
+    # venue-wide patterns
+    for name in xi_patterns.PATTERNS:
+        for look in ({}, {"turn": 60}, {"mirror": "both"}) if name not in RANDOM else ():
+            for t in TIMES:
+                out["wide"].append({"look": dict(look, pattern=name), "t": t, "rgb": wide_frame(dict(look, pattern=name), t).reshape(-1, 3)[:, ::-1].tolist()})
+    many = {"pattern": "Gradient", "color": "#ff0000", "colors": ["#00ff00", "#0000ff"], "colorBy": "bars", "colorBlend": "hard", "mirror": "sides"}
+    out["wide"].append({"look": many, "t": 1.7, "rgb": wide_frame(many, 1.7).reshape(-1, 3)[:, ::-1].tolist()})
+    # which step a timeline is on, and where Autopilot is
+    for loops, cycle in (([1], 1), ([2, 1], 3), ([2, 1], 4), ([3, 1, 2], 16), ([1, 1], 1)):
+        at = [i * 0.75 for i in range(40)]
+        out["timelines"].append({"loops": loops, "cycle": cycle, "at": at, "step": [core.step_index(loops, a, cycle) for a in at]})
+    for loops, scenes in ((1, 2), (4, 3), (8, 5)):
+        beats = [i * 11.5 for i in range(30)]
+        out["autopilot"].append({"loops": loops, "scenes": scenes, "beats": beats, "index": [core.autopilot_step(0, b, loops, scenes)[0] for b in beats]})
     for name in xi_patterns.PATTERNS:
         if name in RANDOM:
             continue
@@ -85,7 +117,7 @@ def main(path):
                     out["colours"].append({"look": look, "on": kind, "t": 5.7, "rgb": v[::5 if kind == "stage" else 1].tolist()})
     with open(path, "w") as f:
         json.dump(out, f, separators=(",", ":"))
-    print(f"{len(out['patterns'])} pattern samples, {len(out['colours'])} colour samples")
+    print(f"{len(out['patterns'])} + {len(out['wide'])} venue-wide pattern samples, {len(out['colours'])} colour samples")
 
 
 if __name__ == "__main__":

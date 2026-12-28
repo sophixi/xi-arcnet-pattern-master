@@ -200,6 +200,10 @@ class App:
         f = ttk.Frame(nb, padding=8)
         nb.add(f, text="Areas")
         self._area_loading = False
+        self.console_bar = ttk.Frame(f)
+        ttk.Label(self.console_bar, text="A CONSOLE RUNS THE LIGHTS. This PC sends nothing until you take them back.", foreground="#b00020",
+                  wraplength=330, justify="left").pack(anchor="w")
+        ttk.Button(self.console_bar, text="Take the lights back", command=self.take_back).pack(anchor="w", pady=(2, 8))
         self.local_bar = ttk.Frame(f)
         self.local_label = ttk.Label(self.local_bar, text="", foreground="#a15c00", wraplength=330, justify="left")
         self.local_label.pack(anchor="w")
@@ -722,7 +726,8 @@ class App:
     def change_look(self, i, look):
         """A look change made on this PC."""
         self.link.go_local()
-        self.engine.set_look(i, look)
+        # this window sets one look for the whole zone: a timeline or single lights set in XI Booking end here
+        self.engine.set_look(i, core.one_look(look))
         self.schedule_save()
         self.refresh_scenes()
 
@@ -921,9 +926,13 @@ class App:
         local = lk.state == "paired" and lk.mode == "local"
         if local and not self.local_bar.winfo_ismapped():
             self.local_label.configure(text="LOCAL: changes made on this PC. XI Booking's changes wait until you hand back.")
-            self.local_bar.pack(fill="x", before=self.local_bar.master.winfo_children()[1])
+            self.local_bar.pack(fill="x", before=self.local_bar.master.winfo_children()[2])
         elif not local and self.local_bar.winfo_ismapped():
             self.local_bar.pack_forget()
+        if self.engine.handed_over and not self.console_bar.winfo_ismapped():
+            self.console_bar.pack(fill="x", before=self.console_bar.master.winfo_children()[2])
+        elif not self.engine.handed_over and self.console_bar.winfo_ismapped():
+            self.console_bar.pack_forget()
         code = lk.pair_code
         self.pair_code_label.configure(text=f"{code[:3]} {code[3:]}" if code else "")
         self.link_status.configure(text=lk.message or lk.summary())
@@ -953,6 +962,11 @@ class App:
             self.link.unpair()
             self.schedule_save()
             self.refresh_scenes()
+
+    def take_back(self):
+        if messagebox.askyesno(APP, "Take the lights back? Stop the console first, or the two will fight."):
+            self.link.apply_local({"kind": "takeBack"})
+            self.schedule_save()
 
     def back_to_remote(self):
         self.link.go_remote()
@@ -1222,6 +1236,10 @@ class App:
         scene_txt = f"   scene: {scene['name']}{' (changed)' if self.scene_changed() else ''}" if scene else ""
         if eng.test_zone is not None:
             flags.append(f"TESTING ZONE {eng.test_zone + 1}")
+        if eng.handed_over:
+            flags.append("HANDED OVER TO A CONSOLE (sending nothing)")
+        if eng.autopilot:
+            flags.append("AUTOPILOT")
         if eng.beat["on"]:
             flags.append("BEAT SYNC" + (" (pulsing)" if eng.beat_tracker.heard() else " (no beat heard)"))
         self.zone_test_btn.configure(text="Stop testing" if eng.test_zone == self.sel else "Test this zone")
@@ -1402,7 +1420,9 @@ def selftest():
     assert int(eng.zone_grids[0].max()) > 0, "no pixel data"
     eng.nodes.close()
     core.core_selftest()
+    core.show_selftest()
     xi_link.link_selftest()
+    xi_link.show_selftest()
     xi_push.push_selftest()  # instant updates: a fake push service on localhost
     xi_local.local_selftest()  # the local backup page: binding, PIN and lockout, taps
     tk.Tcl()  # Tcl/Tk runtime bundled
