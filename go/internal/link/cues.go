@@ -89,9 +89,13 @@ func (l *Link) fireCues(t time.Time) {
 		}
 		l.fired[c.ID] = true
 		l.stopPilot()
-		if l.playScene(c.SceneID, nil) {
-			l.report(&report{cue: c.ID, change: l.change(Tap{Kind: "scene", SceneID: c.SceneID})})
+		played := Tap{Kind: "scene", SceneID: c.SceneID}
+		if l.playList(c.Playlist) {
+			played.Cue = c.ID
+		} else if !l.playScene(c.SceneID, nil) {
+			continue
 		}
+		l.report(&report{cue: c.ID, change: l.change(played)})
 	}
 }
 
@@ -109,6 +113,25 @@ func (l *Link) playScene(id string, fade *float64) bool {
 			s.Beat = map[string]any{"on": b.On, "low": float64(b.Low), "high": float64(b.High), "bar": b.Bar, "areas": texts(b.Areas)}
 		}
 	}
+	l.changed()
+	return true
+}
+
+// playList starts a scheduled playlist at its first block. false = there's none, or nothing on it can be played.
+func (l *Link) playList(p *PlaylistIn) bool {
+	if p == nil {
+		return false
+	}
+	l.eng.SetAutopilot(p.pilot(map[string]bool{}, l.state.beat()))
+	first := l.pilotOn()
+	if first == "" {
+		return false
+	}
+	l.eng.ApplyScene(first, nil, nil, l.eng.Autopilot.Beat)
+	l.eng.Blackout = false
+	l.quick = quick{}
+	s := l.state
+	s.Playlist, s.SceneID, s.Overrides, s.Blackout, s.SceneFade = p, first, nil, false, nil
 	l.changed()
 	return true
 }
@@ -213,6 +236,7 @@ func (l *Link) reported(err error) {
 type Tap struct {
 	Kind    string // scene, colour, back, master, blackout or takeBack
 	SceneID string
+	Cue     string // the cue that started a playlist, for XI Booking to look it up by
 	Snap    bool
 	Name    string
 	Target  string
@@ -226,6 +250,9 @@ func (t Tap) MarshalJSON() ([]byte, error) {
 	switch t.Kind {
 	case "scene":
 		m["sceneId"], m["snap"] = t.SceneID, t.Snap
+		if t.Cue != "" {
+			m["cue"] = t.Cue
+		}
 	case "colour":
 		m["name"], m["target"] = t.Name, t.Target
 	case "master":
