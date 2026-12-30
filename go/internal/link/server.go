@@ -145,7 +145,7 @@ func (w *web) sign(token, socket, channel string) (string, error) {
 	}
 	err := w.ask("POST", pushPath, token, map[string]string{"socket_id": socket, "channel_name": channel}, &a)
 	if err == nil && a.Auth == "" {
-		err = errors.New("XI Booking didn't sign the channel")
+		err = errors.New("XI Venue Management didn't sign the channel")
 	}
 	return a.Auth, err
 }

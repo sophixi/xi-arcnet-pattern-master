@@ -160,7 +160,7 @@ class Link:
         """The push service asks this PC to prove it may hear its venue's channel: XI Booking signs it."""
         res = self._call("POST", PUSH_AUTH_PATH, {"socket_id": socket_id, "channel_name": channel}, self.cfg["booking_token"])
         if not isinstance(res, dict) or not res.get("auth"):
-            raise PermissionError("XI Booking didn't sign the channel")
+            raise PermissionError("XI Venue Management didn't sign the channel")
         return str(res["auth"])
 
     def _push_wake(self, v):
@@ -301,7 +301,7 @@ class Link:
         self.pair_code = ""
         self._pair_key = ""
         self._pair_next = self.mono() + RETRY_AFTER_ERROR
-        self.message = "Asking XI Booking for a code…"
+        self.message = "Asking XI Venue Management for a code…"
         self._send("pair_start", "POST", PAIR_PATH, {})
 
     def cancel_pairing(self):
@@ -317,7 +317,7 @@ class Link:
         self.payload = None
         self._reports.clear()
         self.state = "off"
-        self.message = "Not connected to XI Booking."
+        self.message = "Not connected to XI Venue Management."
 
     # ------------------------------------------------------------ local / remote ----
     def go_local(self):
@@ -451,7 +451,7 @@ class Link:
             self._retry_at[getattr(self, "_downloading", "")] = t + DOWNLOAD_RETRY
             return False
         if err is not None:
-            self.message = f"Can't reach XI Booking ({type(err).__name__}). Lights keep their last look."
+            self.message = f"Can't reach XI Venue Management ({type(err).__name__}). Lights keep their last look."
             self._next_sync = t + RETRY_AFTER_ERROR
             self._pair_next = t + RETRY_AFTER_ERROR
             self._next_status = t + RETRY_AFTER_ERROR
@@ -459,7 +459,7 @@ class Link:
                 self._status_dirty = True
             return True
         if res and res.get("unpaired"):
-            self.message = "XI Booking no longer knows this PC. Connect it again from Settings."
+            self.message = "XI Venue Management no longer knows this PC. Connect it again from Settings."
             self.push.stop()
             self._reports.clear()
             self.cfg["booking_token"] = ""
@@ -468,7 +468,7 @@ class Link:
         if kind == "pair_start":
             self._pair_key = res.get("key", "")
             self.pair_code = res.get("code", "")
-            self.message = (f"Type {self.pair_code[:3]} {self.pair_code[3:]} on XI Booking → Lighting → Setup "
+            self.message = (f"Type {self.pair_code[:3]} {self.pair_code[3:]} on XI Venue Management → Lighting → Setup "
                             f"(good for {res.get('minutes', 15)} minutes).")
             self._pair_next = t + 3
             return True
@@ -486,7 +486,7 @@ class Link:
                 self._reports.clear()
                 self._next_sync = 0
                 self._status_dirty = True
-                self.message = "Connected to XI Booking."
+                self.message = "Connected to XI Venue Management."
                 return True
             if st == "expired":
                 self.cancel_pairing()  # still connected with the old key, when there is one
@@ -502,7 +502,7 @@ class Link:
             return False
         if kind == "sync":
             self._next_sync = t + max(1, float(res.get("pollSeconds", 10)))
-            self.message = "Connected to XI Booking."
+            self.message = "Connected to XI Venue Management."
             if res.get("changed"):
                 self.push.configure(res.get("push"))
                 uc = res.get("updateCheck")
@@ -625,7 +625,7 @@ class Link:
             try:
                 self._make_edit(e)
             except (TypeError, ValueError, KeyError, AttributeError, OverflowError) as err:
-                print(f"change {eid} from XI Booking skipped: {err}")  # never tried again: it can't get better
+                print(f"change {eid} from XI Venue Management skipped: {err}")  # never tried again: it can't get better
             cfg["setup_done"] = (cfg["setup_done"] + [eid])[-core.SETUP_DONE_KEPT:]
             made = True
         if made:
@@ -911,17 +911,17 @@ class Link:
     def summary(self):
         """One line for the status bar."""
         if self.state == "off":
-            return "XI Booking: not connected"
+            return "XI Venue Management: not connected"
         if self.state == "pairing":
-            return f"XI Booking: waiting for code {self.pair_code[:3]} {self.pair_code[3:]}" if self.pair_code else "XI Booking: getting a code…"
+            return f"XI Venue Management: waiting for code {self.pair_code[:3]} {self.pair_code[3:]}" if self.pair_code else "XI Venue Management: getting a code…"
         online = self.mono() - self.last_ok < 60
-        mode = "LOCAL (XI Booking changes wait)" if self.mode == "local" else "remote"
+        mode = "LOCAL (XI Venue Management changes wait)" if self.mode == "local" else "remote"
         instant = "instant updates on" if self.push.connected else "instant updates off (checking every 10 s)"
         local = f" · local page {self.local_url}" if self.local_url else ""
         off = self.clock_error()
         clock = (f" · this PC's clock is {round(abs(off) / 60) or 1} min {'fast' if off > 0 else 'slow'}: "
-                 "cues go by XI Booking's time") if abs(off) >= 45 else ""
-        return f"XI Booking: {'online' if online else 'offline, keeping last look'} · {mode} · {instant}{local}{clock}"
+                 "cues go by XI Venue Management's time") if abs(off) >= 45 else ""
+        return f"XI Venue Management: {'online' if online else 'offline, keeping last look'} · {mode} · {instant}{local}{clock}"
 
 
 def link_selftest():

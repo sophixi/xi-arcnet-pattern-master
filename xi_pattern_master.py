@@ -203,7 +203,7 @@ class App:
         self.local_bar = ttk.Frame(f)
         self.local_label = ttk.Label(self.local_bar, text="", foreground="#a15c00", wraplength=330, justify="left")
         self.local_label.pack(anchor="w")
-        ttk.Button(self.local_bar, text="Back to remote (follow XI Booking)", command=self.back_to_remote).pack(anchor="w", pady=(2, 8))
+        ttk.Button(self.local_bar, text="Back to remote (follow XI Venue Management)", command=self.back_to_remote).pack(anchor="w", pady=(2, 8))
         ttk.Label(f, text="DIMMERS", foreground="#777").pack(anchor="w")
         row = ttk.Frame(f)
         row.pack(fill="x")
@@ -460,7 +460,7 @@ class App:
         self.v_startup = tk.BooleanVar(value=self.cfg["start_with_windows"])
         ttk.Checkbutton(f, text="Start with Windows (minimised, last scene)", variable=self.v_startup,
                         command=self.toggle_startup).grid(row=n + 5, column=0, columnspan=2, sticky="w", pady=(10, 0))
-        lk = ttk.LabelFrame(f, text="Phone control (XI Booking → Lighting)", padding=6)
+        lk = ttk.LabelFrame(f, text="Phone control (XI Venue Management → Lighting)", padding=6)
         lk.grid(row=n + 6, column=0, columnspan=2, sticky="we", pady=(14, 0))
         urow = ttk.Frame(lk)
         urow.pack(fill="x")
@@ -759,7 +759,7 @@ class App:
         paired = self.link.state == "paired"
         for b in self.scene_edit_btns:
             b.configure(state="disabled" if paired else "normal")
-        self.scene_note.configure(text="Scenes come from XI Booking → Lighting → Scenes; edit them there. "
+        self.scene_note.configure(text="Scenes come from XI Venue Management → Lighting → Scenes; edit them there. "
                                        "Play still works here (it switches this PC to Local)." if paired else "")
         self.load_scene_form()
 
@@ -858,7 +858,7 @@ class App:
                     self.local_page_check()
                 self.refresh_link_ui()
         except Exception as e:  # the link must never stop the lights
-            self.status.configure(text=f"XI Booking link error: {e}")
+            self.status.configure(text=f"XI Venue Management link error: {e}")
         self.root.after(50, self.link_tick)
 
     def local_page_check(self):
@@ -920,7 +920,7 @@ class App:
         lk = self.link
         local = lk.state == "paired" and lk.mode == "local"
         if local and not self.local_bar.winfo_ismapped():
-            self.local_label.configure(text="LOCAL: changes made on this PC. XI Booking's changes wait until you hand back.")
+            self.local_label.configure(text="LOCAL: changes made on this PC. XI Venue Management's changes wait until you hand back.")
             self.local_bar.pack(fill="x", before=self.local_bar.master.winfo_children()[1])
         elif not local and self.local_bar.winfo_ismapped():
             self.local_bar.pack_forget()
@@ -949,7 +949,7 @@ class App:
         self.link.start_pairing()
 
     def link_unpair(self):
-        if messagebox.askyesno(APP, "Disconnect from XI Booking? The lights keep their look; phones can't control them until you connect again."):
+        if messagebox.askyesno(APP, "Disconnect from XI Venue Management? The lights keep their look; phones can't control them until you connect again."):
             self.link.unpair()
             self.schedule_save()
             self.refresh_scenes()
@@ -971,7 +971,7 @@ class App:
         u = core.zone_universes(z)
         rng = core.fmt_port(u[0]) + (f"–{core.fmt_port(u[-1])}" if len(u) > 1 else "")
         warn = "  ⚠" if core.zone_problems(z) else ""
-        src = "  (from XI Booking)" if z.get("source") == "booking" else ""
+        src = "  (from XI Venue Management)" if z.get("source") == "booking" else ""
         return f"{'●' if z['enabled'] else '○'} {i + 1}. {z['name']}  [{z['ip']} {rng}]{warn}{src}"
 
     def refresh_zone_list(self):
@@ -1248,7 +1248,7 @@ class App:
         if self._upd_busy:
             return
         if not xi_update.can_self_update():
-            self.set_update_status("Asked from XI Booking, but updates only install in the Windows .exe.")
+            self.set_update_status("Asked from XI Venue Management, but updates only install in the Windows .exe.")
             return
         self.start_update_check(manual=False)
 

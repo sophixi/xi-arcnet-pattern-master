@@ -255,7 +255,7 @@ func (l *Link) Tick() {
 // StartPairing asks for a code.
 func (l *Link) StartPairing() {
 	l.Status, l.PairCode, l.pairKey, l.pairNext = Pairing, "", "", 0
-	l.Message = "Asking XI Booking for a code."
+	l.Message = "Asking XI Venue Management for a code."
 }
 
 // CancelPairing goes back to how it was.
@@ -295,7 +295,7 @@ func (l *Link) pairAnswer(a pairAnswer, err error) {
 		if a.Minutes == 0 {
 			a.Minutes = 15
 		}
-		l.Message = fmt.Sprintf("Type %s on XI Booking, Lighting, Setup (good for %d minutes).", l.PairCode, a.Minutes)
+		l.Message = fmt.Sprintf("Type %s on XI Venue Management, Lighting, Setup (good for %d minutes).", l.PairCode, a.Minutes)
 	case a.State == "connected" && a.Token != "":
 		cfg := l.eng.Cfg
 		cfg.BookingToken, cfg.ScenesSent = a.Token, false
@@ -304,7 +304,7 @@ func (l *Link) pairAnswer(a pairAnswer, err error) {
 		l.known, l.applied, l.pushed = "", 0, 0 // another venue's count starts over
 		l.reports, l.nextSync, l.nextStatus = nil, 0, 0
 		l.forgetSongs()
-		l.Message = "Connected to XI Booking."
+		l.Message = "Connected to XI Venue Management."
 		l.changed()
 	case a.State == "expired":
 		l.CancelPairing()
@@ -314,7 +314,7 @@ func (l *Link) pairAnswer(a pairAnswer, err error) {
 
 // Unpair forgets XI Booking. The lights keep what they show.
 func (l *Link) Unpair() {
-	l.disconnect("Not connected to XI Booking.")
+	l.disconnect("Not connected to XI Venue Management.")
 	cfg := l.eng.Cfg
 	cfg.LinkCache, cfg.ScenesSent = map[string]any{}, false
 	l.state = nil
@@ -391,7 +391,7 @@ func (l *Link) synced(s *State, err error) {
 		return
 	}
 	l.lastOK = t
-	l.Message = "Connected to XI Booking."
+	l.Message = "Connected to XI Venue Management."
 	every := s.PollSeconds
 	if every == 0 {
 		every = 10
@@ -421,11 +421,11 @@ func (s *State) version() int {
 func (l *Link) trouble(err error) {
 	if errors.Is(err, errUnknownKey) {
 		if l.Status == Paired {
-			l.disconnect("XI Booking no longer knows this PC. Connect it again.")
+			l.disconnect("XI Venue Management no longer knows this PC. Connect it again.")
 		}
 		return
 	}
-	l.Message = fmt.Sprintf("Can't reach XI Booking (%v). The lights keep their last look.", err)
+	l.Message = fmt.Sprintf("Can't reach XI Venue Management (%v). The lights keep their last look.", err)
 }
 
 // SetUpdate is the latest word on updates, for XI Booking's Set up page.
@@ -565,16 +565,16 @@ func stamp(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000Z
 func (l *Link) Summary() string {
 	switch l.Status {
 	case Off:
-		return "XI Booking: not connected"
+		return "XI Venue Management: not connected"
 	case Pairing:
 		if l.PairCode == "" {
-			return "XI Booking: getting a code"
+			return "XI Venue Management: getting a code"
 		}
-		return "XI Booking: waiting for code " + l.PairCode
+		return "XI Venue Management: waiting for code " + l.PairCode
 	}
-	s := "XI Booking: offline, keeping the last look"
+	s := "XI Venue Management: offline, keeping the last look"
 	if l.eng.Mono()-l.lastOK < 60 {
-		s = "XI Booking: online"
+		s = "XI Venue Management: online"
 	}
 	if l.Push.Connected() {
 		s += ", instant updates on"
@@ -583,7 +583,7 @@ func (l *Link) Summary() string {
 		s += ", local control"
 	}
 	if off := l.clockError(); math.Abs(off.Seconds()) >= 45 {
-		s += fmt.Sprintf(", this PC's clock is off by %v: cues go by XI Booking's time", off.Round(time.Second))
+		s += fmt.Sprintf(", this PC's clock is off by %v: cues go by XI Venue Management's time", off.Round(time.Second))
 	}
 	return s
 }
