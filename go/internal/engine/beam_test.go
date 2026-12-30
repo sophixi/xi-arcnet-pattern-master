@@ -119,3 +119,16 @@ func TestAimsByHand(t *testing.T) {
 		t.Error("without spots:", got)
 	}
 }
+
+// XI Booking's swatches on the SHEHDS mover's wheel, the same list as its lighting-remote.test.ts.
+func TestNearestColour(t *testing.T) {
+	wheel := []string{"#ffffff", "#ff0000", "#ff8000", "#ffff00", "#00ff00", "#00ffff", "#0000ff", "#8000ff", "#ff00ff", "#00ff80", "#ff0080", "#0080ff", "#ffa84f", "#ffbf00", "#e9e9ff"}
+	for want, slot := range map[string]string{
+		"#ef4444": "#ff0000", "#f59e0b": "#ffbf00", "#fde68a": "#ffa84f", "#ffffff": "#ffffff", "#2dd4bf": "#00ffff",
+		"#3b82f6": "#0080ff", "#7c3aed": "#8000ff", "#ec4899": "#ff0080", "#fff0f0": "#ffffff", "#000000": "#ffffff",
+	} {
+		if got := wheel[nearestColour(wheel, want)]; got != slot {
+			t.Errorf("%s went to %s, not %s", want, got, slot)
+		}
+	}
+}

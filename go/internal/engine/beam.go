@@ -31,19 +31,28 @@ func beamValue(c *config.Channel, look *config.Look) int {
 	return b.From + int(math.RoundToEven(float64(b.To-b.From)*v))
 }
 
-// nearestColour is the slot of a colour wheel closest to a colour, whatever its brightness: the dimmer does that part.
-// The same as XI Booking's src/lib/lighting-beam.ts nearestSlot.
+// nearestColour is the slot of a colour wheel closest to a colour, whatever its brightness (the dimmer does that part):
+// the hue first, less so the paler either one is, then how pale it is. The same as XI Booking's src/lib/lighting-beam.ts
+// nearestSlot.
 func nearestColour(wheel []string, want string) int {
-	full := func(hex string) [3]float64 {
+	// the colour without its white, and how much white that was
+	split := func(hex string) (hue [3]float64, pale float64) {
 		c := toRGB(hex)
-		top := max(c[0], c[1], c[2], 1)
-		return [3]float64{c[0] / top, c[1] / top, c[2] / top}
+		top, low := max(c[0], c[1], c[2]), min(c[0], c[1], c[2])
+		if top <= low {
+			return [3]float64{1, 1, 1}, 1
+		}
+		for i, v := range c {
+			hue[i] = (v - low) / (top - low)
+		}
+		return hue, low / top
 	}
-	w := full(want)
+	w, wp := split(want)
 	best, near := 0, math.Inf(1)
 	for i, hex := range wheel {
-		c := full(hex)
-		if d := (c[0]-w[0])*(c[0]-w[0]) + (c[1]-w[1])*(c[1]-w[1]) + (c[2]-w[2])*(c[2]-w[2]); d < near-1e-9 {
+		s, sp := split(hex)
+		d := (1-wp)*(1-sp)*((s[0]-w[0])*(s[0]-w[0])+(s[1]-w[1])*(s[1]-w[1])+(s[2]-w[2])*(s[2]-w[2])) + (sp-wp)*(sp-wp)
+		if d < near-1e-9 {
 			best, near = i, d
 		}
 	}
