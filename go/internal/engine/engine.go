@@ -68,6 +68,7 @@ type Engine struct {
 	patternDt   float64
 	pace        float64 // how fast patterns run: 1, or a tapped tempo's share of 120 BPM
 	beatPos     *float64
+	ticks       int
 	pilotPos    *float64
 	sceneStart  float64
 	songs       songState
@@ -130,6 +131,7 @@ type Aim struct {
 	Pan, Tilt float64
 	Until     float64
 	Solo      bool // the zone's other lights are dark meanwhile
+	Mark      bool // marking a dead zone: lit inside one too
 }
 
 // Watch is the universe someone is looking at on XI Booking.
@@ -140,17 +142,19 @@ type Watch struct {
 }
 
 type zoneState struct {
-	sources  map[string]*source // by slot: "cur", "old", and "cur/0", "cur/1"... for single lights
-	drawings map[string]*keptDrawing
-	fade     *fade
-	started  float64 // beatClock when its look began, for timelines
-	relay    bool
-	sweep    float64
-	pointed  [][2]float64 // where its heads point, for the way to a new place
-	songFrom *light       // what it showed when a song's show began or ended, while that fades
-	grid     *light
-	enc      []uint8
-	resize   img.Resizer
+	sources   map[string]*source // by slot: "cur", "old", and "cur/0", "cur/1"... for single lights
+	drawings  map[string]*keptDrawing
+	fade      *fade
+	started   float64 // beatClock when its look began, for timelines
+	relay     bool
+	heads     []headAt // where its moving heads may be, for the dead zones
+	headsTick int      // the frame that was worked out in
+	sweep     float64
+	pointed   [][2]float64 // where its heads point, for the way to a new place
+	songFrom  *light       // what it showed when a song's show began or ended, while that fades
+	grid      *light
+	enc       []uint8
+	resize    img.Resizer
 }
 
 type keptDrawing struct {
@@ -281,6 +285,7 @@ func (e *Engine) ZoneGrid(id string) *img.Image {
 func (e *Engine) Tick(dt float64) {
 	cfg := e.Cfg
 	step := dt
+	e.ticks++
 	if e.Paused {
 		step = 0
 	} else {
@@ -297,13 +302,13 @@ func (e *Engine) Tick(dt float64) {
 	for _, w := range e.wide {
 		w.used = false
 	}
-	e.drawZones(step)
+	e.drawZones(step, dt)
 	e.wide = slices.DeleteFunc(e.wide, func(w *wideSource) bool { return !w.used })
 	e.send()
 }
 
 // drawZones draws every zone. Zones that share a picture are drawn one after another, the rest at the same time.
-func (e *Engine) drawZones(dt float64) {
+func (e *Engine) drawZones(dt, real float64) {
 	shares := map[string]bool{} // areas with a venue-wide look somewhere
 	for i := range e.Cfg.Zones {
 		if z := &e.Cfg.Zones[i]; z.Enabled && z.Map != nil && e.anyLook(z, isWide) {
@@ -333,7 +338,7 @@ func (e *Engine) drawZones(dt float64) {
 		jobs = append(jobs, []*config.Zone{z})
 	}
 	run := func(job []*config.Zone) {
-		f := &frame{Engine: e, dt: dt, pictures: map[shareKey]*picture{}}
+		f := &frame{Engine: e, dt: dt, real: real, pictures: map[shareKey]*picture{}}
 		for _, z := range job {
 			f.zone(z)
 		}

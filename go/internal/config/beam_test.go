@@ -70,3 +70,15 @@ func TestChannelBeam(t *testing.T) {
 		t.Errorf("%+v", got)
 	}
 }
+
+func TestDead(t *testing.T) {
+	z, err := ParseZone(map[string]any{"channels": []any{map[string]any{"job": "pan", "degrees": 630.0}, map[string]any{"job": "dimmer", "degrees": 5.0}},
+		"dead": []any{[]any{[]any{[]any{0.1, 2.0}}, "what"}, nil}})
+	if err != nil || !reflect.DeepEqual(z.Dead, [][][][2]float64{{{{0.1, 1}}, {}}, {{}}}) || z.Channels[0].Degrees != 630 || z.Channels[1].Degrees != 0 {
+		t.Error(z.Dead, z.Channels, err)
+	}
+	next, err := z.WithSetup(map[string]any{"name": "Other"})
+	if err != nil || len(next.Dead) != 2 {
+		t.Error("another name drops the dead zones:", next.Dead, err)
+	}
+}

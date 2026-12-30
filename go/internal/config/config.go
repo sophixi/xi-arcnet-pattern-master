@@ -29,10 +29,11 @@ var rates = []int{12, 24, 30, 40, 60, 120} // frames a second
 // Channel is one DMX channel of a light set up in XI Booking: its job, the value it's held at (for jobs that hold one)
 // and which section of the light it drives, from 1 (0 = the whole light).
 type Channel struct {
-	Job   string `json:"job"`
-	Value int    `json:"value"`
-	Pixel int    `json:"pixel"`
-	Beam  *Beam  `json:"beam,omitempty"` // what a look can do with it, instead of only holding the value
+	Job     string  `json:"job"`
+	Value   int     `json:"value"`
+	Pixel   int     `json:"pixel"`
+	Degrees float64 `json:"degrees,omitempty"` // how far pan or tilt goes in all; 0 = not known
+	Beam    *Beam   `json:"beam,omitempty"`    // what a look can do with it, instead of only holding the value
 }
 
 var jobs = []string{"red", "green", "blue", "white", "amber", "uv", "lime", "dimmer", "shutter", "pan", "panFine",
@@ -76,8 +77,9 @@ type Zone struct {
 	Look           Look                    `json:"look"`
 	Channels       []Channel               `json:"channels"`
 	Map            *Map                    `json:"map"`
-	Spots          map[string][][2]float64 `json:"spots"`  // moving heads: spot -> pan and tilt of each light, 0-1
-	Source         string                  `json:"source"` // "booking": XI Booking made it and keeps it
+	Spots          map[string][][2]float64 `json:"spots"`          // moving heads: spot -> pan and tilt of each light, 0-1
+	Dead           [][][][2]float64        `json:"dead,omitempty"` // moving heads: light -> dead zone -> its corners as pan and tilt; none = the head isn't marked there
+	Source         string                  `json:"source"`         // "booking": XI Booking made it and keeps it
 }
 
 // Scene is looks for some zones. Beat is its own Beat sync, nil = leave it as it is.
@@ -289,6 +291,7 @@ func ParseZone(v any) (Zone, error) {
 		Look:           ParseLook(f["look"]),
 		Channels:       parseChannels(f["channels"]),
 		Spots:          parseSpots(f["spots"]),
+		Dead:           parseDead(f["dead"]),
 		Source:         oneOf(f["source"], "", "booking"),
 	}
 	z.Layout = strings.Map(func(r rune) rune {
@@ -337,6 +340,9 @@ func parseChannels(v any) []Channel {
 		c := Channel{Job: oneOf(f["job"], "fixed", jobs...), Beam: parseBeam(f["beam"])}
 		if v, ok := number(f["value"]); ok && (c.Job == "shutter" || c.Job == "speed" || c.Job == "fixed") {
 			c.Value = whole(v, 0, 255)
+		}
+		if v, ok := number(f["degrees"]); ok && (c.Job == "pan" || c.Job == "tilt") {
+			c.Degrees = clamp(v, 0, 1080)
 		}
 		if v, ok := number(f["pixel"]); ok {
 			c.Pixel = int(clamp(v, 0, MaxSections))
@@ -410,6 +416,35 @@ func parseSpots(v any) map[string][][2]float64 {
 			spots = append(spots, [2]float64{clamp(p[0], 0, 1), clamp(p[1], 0, 1)})
 		}
 		out[cut(name, 30)] = spots
+	}
+	return out
+}
+
+// parseDead reads each light's dead zones. A zone whose corners don't read is kept without any, which leaves the head
+// dark: better than leaving the zone out.
+func parseDead(v any) [][][][2]float64 {
+	var out [][][][2]float64
+	lights := asList(v)
+	for _, l := range lights[:min(len(lights), 512)] {
+		zones := [][][2]float64{}
+		list, ok := l.([]any)
+		if !ok {
+			list = []any{nil}
+		}
+		for _, z := range list[:min(len(list), 32)] {
+			corners := [][2]float64{}
+			marks := asList(z)
+			for _, m := range marks[:min(len(marks), 16)] {
+				p, ok := pair(m)
+				if !ok {
+					corners = [][2]float64{}
+					break
+				}
+				corners = append(corners, [2]float64{clamp(p[0], 0, 1), clamp(p[1], 0, 1)})
+			}
+			zones = append(zones, corners)
+		}
+		out = append(out, zones)
 	}
 	return out
 }

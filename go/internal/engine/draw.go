@@ -190,6 +190,7 @@ type picture struct {
 type frame struct {
 	*Engine
 	dt        float64
+	real      float64 // the same, also while paused
 	pictures  map[shareKey]*picture
 	songClock *float64 // while drawing a song's show: the clock its looks run on, instead of the time that has passed
 }
@@ -243,6 +244,7 @@ func (f *frame) zone(z *config.Zone) {
 		clear(st.enc) // every channel of the group at 0 except the one being checked
 		st.enc[*t.Light*len(z.Channels)+*t.Channel] = 255
 	}
+	f.keepDark(z, st)
 }
 
 func fill[T uint8 | float32](p []T, v T) {

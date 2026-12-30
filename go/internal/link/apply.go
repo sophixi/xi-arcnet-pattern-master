@@ -200,7 +200,7 @@ func (l *Link) applyTest(s *State) {
 	}
 	e.Aim = nil
 	if a := s.Aiming; a != nil && a.Zone != "" {
-		e.Aim = &engine.Aim{Zone: a.Zone, Light: a.Light, Pan: clamp(a.Pan, 0, 1), Tilt: clamp(a.Tilt, 0, 1), Until: now + a.SecondsLeft, Solo: a.Solo}
+		e.Aim = &engine.Aim{Zone: a.Zone, Light: a.Light, Pan: clamp(a.Pan, 0, 1), Tilt: clamp(a.Tilt, 0, 1), Until: now + a.SecondsLeft, Solo: a.Solo, Mark: a.Mark}
 	}
 }
 
@@ -254,7 +254,7 @@ func groupZone(g Group) config.Zone {
 	f := map[string]any{
 		"id": g.ID, "source": "booking", "name": "Lights", "area": g.Area, "ip": g.IP,
 		"net": g.Port >> 8 & 0x7F, "subnet": g.Port >> 4 & 0x0F, "universe": g.Port & 0x0F,
-		"start_channel": g.Start, "flip_x": g.Reverse, "channels": g.Channels, "spots": g.Spots,
+		"start_channel": g.Start, "flip_x": g.Reverse, "channels": g.Channels, "spots": g.Spots, "dead": g.Dead,
 	}
 	if g.Name != "" {
 		f["name"] = cut(g.Name, 60)

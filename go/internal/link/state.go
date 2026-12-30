@@ -110,6 +110,7 @@ type (
 		Reverse  bool   `json:"reverse"`
 		Channels any    `json:"channels"`
 		Spots    any    `json:"spots"`
+		Dead     any    `json:"dead"` // no dead zones in the room: null
 		Map      any    `json:"map"`
 	}
 	// Setup is what was changed on Boxes & zones, and saved boxes to look after.
@@ -155,6 +156,7 @@ type (
 		Pan         float64 `json:"pan"`
 		Tilt        float64 `json:"tilt"`
 		Solo        bool    `json:"solo"` // only the light being aimed is lit
+		Mark        bool    `json:"mark"` // marking a dead zone
 		SecondsLeft float64 `json:"secondsLeft"`
 	}
 	FlashIn struct {

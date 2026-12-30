@@ -30,7 +30,7 @@ func (z *Zone) WithSetup(change map[string]any) (Zone, error) {
 	}
 	f["id"] = z.ID
 	out, err := ParseZone(f)
-	out.Look, out.Channels, out.Map, out.Spots, out.Source = z.Look, z.Channels, z.Map, z.Spots, z.Source
+	out.Look, out.Channels, out.Map, out.Spots, out.Dead, out.Source = z.Look, z.Channels, z.Map, z.Spots, z.Dead, z.Source
 	return out, err
 }
 
