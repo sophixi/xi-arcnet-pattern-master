@@ -109,10 +109,11 @@ type Stop struct {
 	Seconds, Beats float64
 }
 
-// Flash is lights held at full white: zone id -> its lights, nil = all of them.
+// Flash is lights held at full white: zone id -> its lights, nil = all of them. Strobe above 0 also strobes those that can.
 type Flash struct {
-	Zones map[string][]int
-	Until float64
+	Zones  map[string][]int
+	Until  float64
+	Strobe float64
 }
 
 // Test lights a zone's lights one after another; Light one light, blinking; Channel only that channel of it.
@@ -128,6 +129,7 @@ type Aim struct {
 	Light     int
 	Pan, Tilt float64
 	Until     float64
+	Solo      bool // the zone's other lights are dark meanwhile
 }
 
 // Watch is the universe someone is looking at on XI Booking.

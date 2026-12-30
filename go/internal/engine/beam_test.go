@@ -60,7 +60,15 @@ func TestBeam(t *testing.T) {
 	l = show(nil)
 	same(t, "flashed: open and white", l[0], 128, 128, 255, 255, 0, 0, 128, 0)
 	same(t, "the next one isn't", l[2], 128, 128, 54, 255, 2, 12, 0, 0)
+	e.Flash.Strobe = 0.5
+	l = show(nil)
+	same(t, "flashed with strobe", l[0], 128, 128, 54, 255, 0, 0, 128, 0)
 	e.Flash = nil
+	e.Aim = &Aim{Zone: "gm", Light: 1, Pan: 0.2, Tilt: 0.5, Until: e.Clock() + 60, Solo: true}
+	if l = show(nil); l[0][3] != 0 || l[1][3] != 255 || l[2][3] != 0 || l[1][0] != 51 {
+		t.Error("aiming one mover should light that one alone:", l)
+	}
+	e.Aim = nil
 	e.Blackout = true
 	if l = show(nil); l[0][3] != 0 {
 		t.Error("blackout leaves the dimmer at", l[0][3])

@@ -154,11 +154,13 @@ type (
 		Light       int     `json:"light"`
 		Pan         float64 `json:"pan"`
 		Tilt        float64 `json:"tilt"`
+		Solo        bool    `json:"solo"` // only the light being aimed is lit
 		SecondsLeft float64 `json:"secondsLeft"`
 	}
 	FlashIn struct {
 		Zones       map[string][]int `json:"zones"` // null = the whole zone
 		SecondsLeft float64          `json:"secondsLeft"`
+		Strobe      float64          `json:"strobe"`
 	}
 	WatchIn struct {
 		IP          string  `json:"ip"`

@@ -209,7 +209,12 @@ func (f *frame) zone(z *config.Zone) {
 		grid = lightOf(t)
 	} else if aiming { // beams on, so people can see where they point
 		grid = newLight(z.Cols, z.Rows)
-		fill(grid.Pix, 255)
+		if a := f.Aim; a.Solo && a.Light >= 0 && a.Light < z.Lights() {
+			secs := z.Sections()
+			fill(grid.Pix[a.Light*secs*3:(a.Light+1)*secs*3], 255)
+		} else {
+			fill(grid.Pix, 255)
+		}
 	} else {
 		grid = f.output(z, st)
 		f.flash(z, grid)
@@ -394,13 +399,16 @@ func (f *frame) beams(z *config.Zone, look *config.Look) []*config.Look {
 	for i := range out {
 		out[i] = look
 	}
-	flashed, on := []int(nil), false
+	flashed, on, flash := []int(nil), false, (*config.Look)(nil)
 	if f.Flash != nil && f.Mono() < f.Flash.Until {
 		flashed, on = f.Flash.Zones[z.ID]
+		if f.Flash.Strobe > 0 {
+			flash = &config.Look{Mode: "off", Beam: map[string]float64{"strobe": f.Flash.Strobe}} // the wheel stays open
+		}
 	}
 	if len(out) == 1 { // its picks and flashes count sections
 		if on {
-			out[0] = nil
+			out[0] = flash
 		}
 		return out
 	}
@@ -413,7 +421,7 @@ func (f *frame) beams(z *config.Zone, look *config.Look) []*config.Look {
 	}
 	for i := range out {
 		if on && (flashed == nil || slices.Contains(flashed, i)) {
-			out[i] = nil
+			out[i] = flash
 		}
 	}
 	return out

@@ -175,7 +175,7 @@ func (l *Link) applyMoment(s *State) {
 	until := func(seconds float64) float64 { return e.Mono() + clamp(seconds, 0, maxHeld) }
 	e.Flash, e.Watch = nil, nil
 	if s.Flash != nil {
-		e.Flash = &engine.Flash{Zones: s.Flash.Zones, Until: until(s.Flash.SecondsLeft)}
+		e.Flash = &engine.Flash{Zones: s.Flash.Zones, Until: until(s.Flash.SecondsLeft), Strobe: min(max(s.Flash.Strobe, 0), 1)}
 	}
 	if s.Watch != nil {
 		e.Watch = &engine.Watch{IP: s.Watch.IP, Port: s.Watch.Port, Until: until(s.Watch.SecondsLeft)}
@@ -200,7 +200,7 @@ func (l *Link) applyTest(s *State) {
 	}
 	e.Aim = nil
 	if a := s.Aiming; a != nil && a.Zone != "" {
-		e.Aim = &engine.Aim{Zone: a.Zone, Light: a.Light, Pan: clamp(a.Pan, 0, 1), Tilt: clamp(a.Tilt, 0, 1), Until: now + a.SecondsLeft}
+		e.Aim = &engine.Aim{Zone: a.Zone, Light: a.Light, Pan: clamp(a.Pan, 0, 1), Tilt: clamp(a.Tilt, 0, 1), Until: now + a.SecondsLeft, Solo: a.Solo}
 	}
 }
 
