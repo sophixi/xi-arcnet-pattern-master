@@ -96,7 +96,7 @@ func dimmers(channels []config.Channel, secs int) (whole bool, section []bool) {
 // light's average. Colour lights mix the colour (white taken out when there's a white channel) and share the brightness
 // with a dimmer channel (split false: hold it at full); lights without colour put the brightness on the dimmer, or on
 // white or UV when there's no dimmer.
-func encodeJobs(g *light, channels []config.Channel, secs int, lut *curve, split bool, aims [][2]float64, haze int, relay bool) []uint8 {
+func encodeJobs(g *light, channels []config.Channel, secs int, lut *curve, split bool, aims [][2]float64, beams []*config.Look, haze int, relay bool) []uint8 {
 	lights := max(1, g.W/secs)
 	out := make([]uint8, 0, lights*len(channels))
 	if lights*secs > g.W {
@@ -151,6 +151,10 @@ func encodeJobs(g *light, channels []config.Channel, secs int, lut *curve, split
 		}
 		pan := int(min(max(math.RoundToEven(aim[0]*65535), 0), 65535))
 		tilt := int(min(max(math.RoundToEven(aim[1]*65535), 0), 65535))
+		var beam *config.Look
+		if l < len(beams) {
+			beam = beams[l]
+		}
 		for _, c := range channels {
 			p := &all
 			if c.Pixel > 0 && c.Pixel <= secs {
@@ -199,8 +203,8 @@ func encodeJobs(g *light, channels []config.Channel, secs int, lut *curve, split
 				if relay {
 					v = 255
 				}
-			default: // shutter (held open), move speed, anything else: the value XI Booking gave
-				v = uint8(min(max(c.Value, 0), 255))
+			default: // shutter (held open), move speed, anything else: the value XI Booking gave, unless the look sets it
+				v = uint8(min(max(beamValue(&c, beam), 0), 255))
 			}
 			out = append(out, v)
 		}

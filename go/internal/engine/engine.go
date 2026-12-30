@@ -30,6 +30,7 @@ const (
 	watchRate      = 10  // frames a second kept for the live channel view
 	maxWatchFrames = 20
 	parked         = "Parked"
+	pointGlide     = 0.15 // seconds a head takes most of the way to where a finger points it
 )
 
 // sweepLeg is the seconds a moving head takes from one spot to the next.
@@ -143,7 +144,8 @@ type zoneState struct {
 	started  float64 // beatClock when its look began, for timelines
 	relay    bool
 	sweep    float64
-	songFrom *light // what it showed when a song's show began or ended, while that fades
+	pointed  map[int][2]float64 // heads pointed by hand, where they are on the way there
+	songFrom *light             // what it showed when a song's show began or ended, while that fades
 	grid     *light
 	enc      []uint8
 	resize   img.Resizer

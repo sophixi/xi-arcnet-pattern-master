@@ -59,6 +59,15 @@ Beat sync, patterns, timelines and Autopilot follow a performer's Ableton Live t
 - **The PC's firewall lets it in only after the installer has run again** (`openFirewall`; updates can't change that). The laptop must be on a network the PC is on, not the guest Wi-Fi.
 - Checked against Ableton's own library (Python package LinkPython-extern) on one machine: within 0.2 ms, through tempo changes, start and stop. Not tried with Live itself or over Wi-Fi yet.
 
+## Moving heads and beams
+
+For XI Booking's Remote and Room spots (Dec 30). The PC says `remote` in `knows` when it has this. A look without these fields plays exactly as before.
+
+- **A look** may carry `beam` (`strobe`, `zoom`, `focus`, `iris`, `spin` 0 to 1; `gobo`, `prism`, `prism2`, `frost` which one, from 0), `pos` (light number to pan and tilt, pointed by hand) and `spotOf` (light number to a saved spot's name, so aiming the spot again moves it). Single lights (`picks`) have a `beam` of their own. `sweep` 3 gives each head one of the look's spots, in turn.
+- **A channel** may carry `beam`: a range (`kind`, `from`, `to`), a choice (`kind`, `slots`) or a colour wheel (`kind` "wheel", `slots`, `colors`). Its `job` stays `shutter` or `fixed`, so an older app keeps holding `value`. The wheel goes to the colour nearest the look's main one.
+- A head pointed by hand glides for about 0.15 s, since the phone sends a few places a second. A light being tested, aimed or flashed is open and white: no strobe, no gobo.
+- Channels that turn a lamp off or reset a light never get a `beam`: XI Booking holds them.
+
 ## Where things are
 
 | Folder | What |

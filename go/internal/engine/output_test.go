@@ -19,7 +19,7 @@ func jobs(names ...string) (out []config.Channel) {
 }
 
 func encode(l *light, channels []config.Channel, secs int) []uint8 {
-	return encodeJobs(l, channels, secs, newCurve(2.2), true, nil, 0, false)
+	return encodeJobs(l, channels, secs, newCurve(2.2), true, nil, nil, 0, false)
 }
 
 // The dimmer and the colours together give the light the curve asks for, all the way down, without jumping about.

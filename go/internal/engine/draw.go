@@ -233,7 +233,7 @@ func (f *frame) zone(z *config.Zone) {
 	if look.Mode == "off" {
 		haze = 0
 	}
-	st.enc = encodeJobs(grid, z.Channels, z.Sections(), f.curve, !f.AsPython, f.aims(z, st, look), haze, st.relay)
+	st.enc = encodeJobs(grid, z.Channels, z.Sections(), f.curve, !f.AsPython, f.aims(z, st, look), f.beams(z, look), haze, st.relay)
 	if t := f.Test; f.testing(z) && atLeast0(t.Light, z.Lights()) && atLeast0(t.Channel, len(z.Channels)) {
 		clear(st.enc) // every channel of the group at 0 except the one being checked
 		st.enc[*t.Light*len(z.Channels)+*t.Channel] = 255
@@ -319,7 +319,8 @@ func (f *frame) aims(z *config.Zone, st *zoneState, look *config.Look) [][2]floa
 	if aim != nil && (aim.Zone != z.ID || f.Clock() >= aim.Until) {
 		aim = nil
 	}
-	if len(z.Spots) == 0 && aim == nil {
+	if len(z.Spots) == 0 && aim == nil && look.Pos == nil {
+		st.pointed = nil
 		return nil
 	}
 	spot := func(name string, i int) [2]float64 {
@@ -350,11 +351,65 @@ func (f *frame) aims(z *config.Zone, st *zoneState, look *config.Look) [][2]floa
 		k = (1 - math.Cos(math.Pi*math.Mod(t, leg)/leg)) / 2 // ease in and out
 	}
 	out := make([][2]float64, n)
+	pointed := map[int][2]float64{}
 	for i := range out {
 		a, b := spot(from, i), spot(to, i)
+		if look.Sweep == config.SweepSplit && len(names) > 0 {
+			a = spot(names[i%len(names)], i)
+			b = a
+		}
 		out[i] = [2]float64{a[0] + (b[0]-a[0])*k, a[1] + (b[1]-a[1])*k}
+		if name, ok := look.SpotOf[i]; ok {
+			out[i] = spot(name, i)
+		}
+		if p, ok := look.Pos[i]; ok { // a finger's moves come a few times a second: go there smoothly
+			if was, ok := st.pointed[i]; ok {
+				by := min(1, f.dt/pointGlide)
+				p = [2]float64{was[0] + (p[0]-was[0])*by, was[1] + (p[1]-was[1])*by}
+			}
+			out[i], pointed[i] = p, p
+		}
 		if aim != nil && (aim.Light < 0 || aim.Light == i) {
 			out[i] = [2]float64{aim.Pan, aim.Tilt}
+		}
+	}
+	st.pointed = pointed
+	return out
+}
+
+// beams is the look each light's strobe, gobo, colour wheel and so on go by; nil = open and white, for a light that's
+// being tested, flashed or aimed. No list at all when none of the channels can do any of it.
+func (f *frame) beams(z *config.Zone, look *config.Look) []*config.Look {
+	if !slices.ContainsFunc(z.Channels, func(c config.Channel) bool { return c.Beam != nil }) {
+		return nil
+	}
+	out := make([]*config.Look, z.Lights())
+	if f.testing(z) || f.Aim != nil && f.Aim.Zone == z.ID && f.Clock() < f.Aim.Until {
+		return out
+	}
+	for i := range out {
+		out[i] = look
+	}
+	flashed, on := []int(nil), false
+	if f.Flash != nil && f.Mono() < f.Flash.Until {
+		flashed, on = f.Flash.Zones[z.ID]
+	}
+	if len(out) == 1 { // its picks and flashes count sections
+		if on {
+			out[0] = nil
+		}
+		return out
+	}
+	for i := range look.Picks {
+		for _, l := range look.Picks[i].Lights {
+			if l < len(out) {
+				out[l] = &look.Picks[i].Look
+			}
+		}
+	}
+	for i := range out {
+		if on && (flashed == nil || slices.Contains(flashed, i)) {
+			out[i] = nil
 		}
 	}
 	return out

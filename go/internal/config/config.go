@@ -32,6 +32,7 @@ type Channel struct {
 	Job   string `json:"job"`
 	Value int    `json:"value"`
 	Pixel int    `json:"pixel"`
+	Beam  *Beam  `json:"beam,omitempty"` // what a look can do with it, instead of only holding the value
 }
 
 var jobs = []string{"red", "green", "blue", "white", "amber", "uv", "lime", "dimmer", "shutter", "pan", "panFine",
@@ -333,7 +334,7 @@ func parseChannels(v any) []Channel {
 	list := asList(v)
 	for _, item := range list[:min(len(list), 512)] {
 		f := asFields(item)
-		c := Channel{Job: oneOf(f["job"], "fixed", jobs...)}
+		c := Channel{Job: oneOf(f["job"], "fixed", jobs...), Beam: parseBeam(f["beam"])}
 		if v, ok := number(f["value"]); ok && (c.Job == "shutter" || c.Job == "speed" || c.Job == "fixed") {
 			c.Value = whole(v, 0, 255)
 		}
