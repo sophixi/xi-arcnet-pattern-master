@@ -53,6 +53,7 @@ type Look struct {
 	Beam        map[string]float64 `json:"beam,omitempty"`        // strobe, gobo, focus...: see beam.go
 	Pos         map[int][2]float64 `json:"pos,omitempty"`         // heads pointed by hand: pan and tilt, 0-1
 	SpotOf      map[int]string     `json:"spotOf,omitempty"`      // heads on a spot of their own
+	MoveTime    float64            `json:"moveTime,omitempty"`    // seconds heads take to a new place; 0 = at once
 	Picks       []Pick             `json:"picks,omitempty"`       // single lights showing something else
 	LightLevels map[int]float64    `json:"lightLevels,omitempty"` // single lights' own brightness
 	Steps       []Step             `json:"steps,omitempty"`       // a timeline; the look itself is then its first step

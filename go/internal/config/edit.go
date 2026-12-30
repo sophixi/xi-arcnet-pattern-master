@@ -69,7 +69,7 @@ func (c *Config) ChangeSettings(change map[string]any) error {
 
 // Plain is the look for every light, all the time: no timeline and no single lights.
 func (l Look) Plain() Look {
-	l.Picks, l.LightLevels, l.Pos, l.SpotOf, l.Steps, l.Cycle = nil, nil, nil, nil, nil, 0
+	l.Picks, l.LightLevels, l.Pos, l.SpotOf, l.Steps, l.Cycle, l.MoveTime = nil, nil, nil, nil, nil, 0, 0
 	return l
 }
 

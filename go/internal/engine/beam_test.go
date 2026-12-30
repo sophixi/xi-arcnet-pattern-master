@@ -75,7 +75,14 @@ func TestAimsByHand(t *testing.T) {
 		t.Error("split between two spots:", got)
 	}
 	look := map[string]any{"mode": "solid", "aim": "DJ", "pos": map[string]any{"0": []any{1.0, 0.5}}, "spotOf": map[string]any{"1": "Disco ball", "2": "Gone"}}
-	if got := pan(show(look)); got != [3]uint8{255, at(0.7), at(0.5)} {
+	settle := func() [][]uint8 {
+		for range 120 {
+			show(nil)
+		}
+		return show(nil)
+	}
+	show(look)
+	if got := pan(settle()); got != [3]uint8{255, at(0.7), at(0.5)} {
 		t.Error("one by hand, one on its own spot, one on a spot that's gone:", got)
 	}
 	look["pos"] = map[string]any{"0": []any{0.0, 0.5}}
@@ -83,14 +90,24 @@ func TestAimsByHand(t *testing.T) {
 	if first == 0 || first == 255 {
 		t.Error("a drag should glide, not jump:", first)
 	}
-	for range 60 {
-		show(nil)
-	}
-	if got := pan(show(nil))[0]; got != 0 {
+	if got := pan(settle())[0]; got != 0 {
 		t.Error("and arrive:", got)
 	}
+	// a move time slows a new spot down, and it still gets there
+	slow := map[string]any{"mode": "solid", "aim": "Disco ball", "moveTime": 2.0}
+	from := pan(show(map[string]any{"mode": "solid", "aim": "DJ"}))
+	if got := pan(show(slow)); got[0] <= from[0] || got[0] >= at(0.6) {
+		t.Error("two seconds to the disco ball started with", from, "then", got)
+	}
+	for range 400 {
+		show(nil)
+	}
+	if got := pan(show(nil)); got != [3]uint8{at(0.6), at(0.7), at(0.8)} {
+		t.Error("the slow move ended at", got)
+	}
 	z.Spots = nil // a light with no saved spots can be pointed too
-	if got := pan(show(look)); got != [3]uint8{0, at(0.5), at(0.5)} {
+	show(look)
+	if got := pan(settle()); got != [3]uint8{0, at(0.5), at(0.5)} {
 		t.Error("without spots:", got)
 	}
 }

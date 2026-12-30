@@ -351,7 +351,10 @@ func (f *frame) aims(z *config.Zone, st *zoneState, look *config.Look) [][2]floa
 		k = (1 - math.Cos(math.Pi*math.Mod(t, leg)/leg)) / 2 // ease in and out
 	}
 	out := make([][2]float64, n)
-	pointed := map[int][2]float64{}
+	glide := look.MoveTime / 3 // most of the way in that time
+	if look.Sweep == 1 || look.Sweep == 2 {
+		glide = 0 // a sweep has its own pace
+	}
 	for i := range out {
 		a, b := spot(from, i), spot(to, i)
 		if look.Sweep == config.SweepSplit && len(names) > 0 {
@@ -362,18 +365,19 @@ func (f *frame) aims(z *config.Zone, st *zoneState, look *config.Look) [][2]floa
 		if name, ok := look.SpotOf[i]; ok {
 			out[i] = spot(name, i)
 		}
+		slow := glide
 		if p, ok := look.Pos[i]; ok { // a finger's moves come a few times a second: go there smoothly
-			if was, ok := st.pointed[i]; ok {
-				by := min(1, f.dt/pointGlide)
-				p = [2]float64{was[0] + (p[0]-was[0])*by, was[1] + (p[1]-was[1])*by}
-			}
-			out[i], pointed[i] = p, p
+			out[i], slow = p, max(glide, pointGlide)
+		}
+		if slow > 0 && len(st.pointed) == n {
+			was, by := st.pointed[i], min(1, f.dt/slow)
+			out[i] = [2]float64{was[0] + (out[i][0]-was[0])*by, was[1] + (out[i][1]-was[1])*by}
 		}
 		if aim != nil && (aim.Light < 0 || aim.Light == i) {
 			out[i] = [2]float64{aim.Pan, aim.Tilt}
 		}
 	}
-	st.pointed = pointed
+	st.pointed = append(st.pointed[:0], out...)
 	return out
 }
 

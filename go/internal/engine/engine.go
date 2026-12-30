@@ -144,8 +144,8 @@ type zoneState struct {
 	started  float64 // beatClock when its look began, for timelines
 	relay    bool
 	sweep    float64
-	pointed  map[int][2]float64 // heads pointed by hand, where they are on the way there
-	songFrom *light             // what it showed when a song's show began or ended, while that fades
+	pointed  [][2]float64 // where its heads point, for the way to a new place
+	songFrom *light       // what it showed when a song's show began or ended, while that fades
 	grid     *light
 	enc      []uint8
 	resize   img.Resizer

@@ -92,6 +92,9 @@ func readBeam(v any) map[string]float64 {
 
 // readAims is the heads a look points one by one: by hand, or at a spot.
 func readAims(out *Look, f fields) {
+	if n, ok := number(f["moveTime"]); ok {
+		out.MoveTime = clamp(n, 0, 10)
+	}
 	light := func(k string) (int, bool) {
 		i, err := strconv.Atoi(strings.TrimSpace(k))
 		return i, err == nil && i >= 0 && i < maxLights
