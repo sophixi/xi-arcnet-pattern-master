@@ -230,7 +230,7 @@ func TestParityShows(t *testing.T) {
 			net := &recorder{}
 			e := New(cfg, dir, net)
 			defer e.Close()
-			e.everyFrame = true
+			e.AsPython = true
 			now := 1000.0
 			clock := func() float64 { return now }
 			e.Clock, e.Mono, e.Tracker.Clock = clock, clock, clock

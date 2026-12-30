@@ -1,11 +1,9 @@
 package engine
 
 import (
-	"math"
 	"strconv"
 
 	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/config"
-	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/img"
 	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/song"
 )
 
@@ -70,7 +68,7 @@ func (e *Engine) stepSong(dt float64) {
 }
 
 // withSong puts the song's show over what the scene shows, both with their dimmers done.
-func (f *frame) withSong(z *config.Zone, st *zoneState, scene *img.Image, level float64) *img.Image {
+func (f *frame) withSong(z *config.Zone, st *zoneState, scene *light, level float64) *light {
 	out := scene
 	if l := f.Song.lane(z); l != nil {
 		out = f.songGrid(z, st, l)
@@ -87,24 +85,13 @@ func (f *frame) withSong(z *config.Zone, st *zoneState, scene *img.Image, level 
 	return out
 }
 
-// mix fades a picture in over an older one: k 0 is all the old, 1 all the new. nil = from dark.
-func mix(to, from *img.Image, k float64) {
-	for i, v := range to.Pix {
-		a := 0.0
-		if from != nil {
-			a = float64(from.Pix[i])
-		}
-		to.Pix[i] = uint8(a + (float64(v)-a)*k + 0.5)
-	}
-}
-
 // songGrid is a zone at this beat of the show: the block, its brightness, the crossfade, then any hit. The order is
 // XI Booking's src/lib/lighting-song-picture.ts.
-func (f *frame) songGrid(z *config.Zone, st *zoneState, l *song.Lane) *img.Image {
+func (f *frame) songGrid(z *config.Zone, st *zoneState, l *song.Lane) *light {
 	show, beat := f.Song.Show, f.Song.Beat
-	block := func(n int) *img.Image {
+	block := func(n int) *light {
 		if n < 0 {
-			return img.New(z.Cols, z.Rows, 3)
+			return newLight(z.Cols, z.Rows)
 		}
 		b := &l.Blocks[n]
 		at := b.Seconds(beat)
@@ -124,7 +111,7 @@ func (f *frame) songGrid(z *config.Zone, st *zoneState, l *song.Lane) *img.Image
 	if h == nil {
 		return g
 	}
-	light, dark := h.Light(beat)
+	bright, dark := h.Light(beat)
 	if dark {
 		clear(g.Pix)
 		return g
@@ -134,7 +121,7 @@ func (f *frame) songGrid(z *config.Zone, st *zoneState, l *song.Lane) *img.Image
 		c = rgbOf(h.Colour())
 	}
 	for i, v := range g.Pix {
-		g.Pix[i] = max(v, uint8(math.Round(float64(c[i%3])*light)))
+		g.Pix[i] = max(v, float32(c[i%3])*float32(bright))
 	}
 	return g
 }

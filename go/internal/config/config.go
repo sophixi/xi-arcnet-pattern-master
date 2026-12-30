@@ -24,7 +24,7 @@ const (
 	maxFade     = 10.0
 )
 
-var rates = []int{12, 24, 30, 60, 120} // frames a second
+var rates = []int{12, 24, 30, 40, 60, 120} // frames a second
 
 // Channel is one DMX channel of a light set up in XI Booking: its job, the value it's held at (for jobs that hold one)
 // and which section of the light it drives, from 1 (0 = the whole light).
@@ -94,7 +94,8 @@ type Config struct {
 	BindIP           string             `json:"bind_ip"`
 	Version          int                `json:"config_version"`
 	FPS              int                `json:"fps"`
-	Brightness       float64            `json:"brightness"` // 0 black, 0.5 unchanged, 1 white
+	ArtSync          bool               `json:"art_sync,omitempty"` // boxes put out each frame together (engine.ArtNet.Sync)
+	Brightness       float64            `json:"brightness"`         // 0 black, 0.5 unchanged, 1 white
 	Contrast         float64            `json:"contrast"`
 	Hue              float64            `json:"hue"`
 	Tint             float64            `json:"tint"`
@@ -145,6 +146,7 @@ func Parse(v any) (*Config, error) {
 		BindIP:           n.text("bind_ip", ""),
 		Version:          2,
 		FPS:              nearestRate(n.number("fps", 60, 1, 120)),
+		ArtSync:          n.flag("art_sync", false),
 		Brightness:       n.number("brightness", 0.5, 0, 1),
 		Contrast:         n.number("contrast", 1, 0, 3),
 		Hue:              n.number("hue", 30, -1e6, 1e6),

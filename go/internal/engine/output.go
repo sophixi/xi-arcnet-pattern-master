@@ -2,18 +2,10 @@ package engine
 
 import (
 	"math"
+	"strings"
 
 	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/config"
-	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/img"
 )
-
-// gammaTable is the bulbs' output curve: 0 stays 0, 255 stays 255.
-func gammaTable(gamma float64) (t [256]uint8) {
-	for i := range t {
-		t[i] = uint8(min(math.Pow(float64(i)/255, gamma)*255+0.5, 255))
-	}
-	return t
-}
 
 // lookTable is contrast around mid-grey, then brightness: 0 = black, 0.5 = unchanged, 1 = white.
 func lookTable(contrast, brightness float64) (t [256]uint8) {
@@ -29,42 +21,33 @@ func lookTable(contrast, brightness float64) (t [256]uint8) {
 	return t
 }
 
-func dimmed(v uint8, level float64) uint8 { return uint8(float32(v) * float32(level)) }
+func luma(r, g, b float32) float32 { return 0.299*r + 0.587*g + 0.114*b }
 
-func dim(g *img.Image, level float64) {
-	if level >= 1 {
-		return
-	}
-	var t [256]uint8
-	for i := range t {
-		t[i] = dimmed(uint8(i), level)
-	}
-	for i, v := range g.Pix {
-		g.Pix[i] = t[v]
-	}
-}
+func amber(r, g float32) float32 { return min(r, g*2)/2 + min(r, g)/2 }
 
-func amber(r, g int) int { return min(r, g*2)/2 + min(r, g)/2 }
-
-// encodePixels turns a zone's colours into channel values, a letter of the layout each.
-func encodePixels(g *img.Image, layout string, lut *[256]uint8) []uint8 {
-	hasWhite := false
-	for _, l := range layout {
-		hasWhite = hasWhite || l == 'W'
-	}
+// encodePixels turns a zone's colours into channel values, a letter of the layout each. A D is a dimmer: it shares the
+// brightness with the colours (splitDimmer).
+func encodePixels(g *light, layout string, lut *curve, split bool) []uint8 {
+	hasWhite := strings.Contains(layout, "W")
+	split = split && strings.Count(layout, "D") == 1 && strings.ContainsAny(layout, "RGBWA")
 	out := make([]uint8, 0, g.W*g.H*len(layout))
 	for i := 0; i < len(g.Pix); i += 3 {
-		r8, g8, b8 := lut[g.Pix[i]], lut[g.Pix[i+1]], lut[g.Pix[i+2]]
-		r, gr, b := int(r8), int(g8), int(b8)
-		w, off := min(r, gr, b), 0
+		r, gr, b := lut.at(g.Pix[i]), lut.at(g.Pix[i+1]), lut.at(g.Pix[i+2])
+		dimmer := uint8(255)
+		if split {
+			var k float32
+			dimmer, k = splitDimmer(max(r, gr, b))
+			r, gr, b = r*k, gr*k, b*k
+		}
+		w, off := min(r, gr, b), float32(0)
 		if hasWhite { // the white part comes from the white light
 			off = w
 		}
 		for _, l := range []byte(layout) {
-			v := 0
+			v := float32(0)
 			switch l {
 			case 'L':
-				v = int(img.Luma(r8, g8, b8))
+				v = luma(r, gr, b)
 			case 'R':
 				v = r - off
 			case 'G':
@@ -76,9 +59,10 @@ func encodePixels(g *img.Image, layout string, lut *[256]uint8) []uint8 {
 			case 'A':
 				v = amber(r, gr)
 			case 'D':
-				v = 255
+				out = append(out, dimmer)
+				continue
 			}
-			out = append(out, uint8(v))
+			out = append(out, channel(v))
 		}
 	}
 	return out
@@ -86,12 +70,33 @@ func encodePixels(g *img.Image, layout string, lut *[256]uint8) []uint8 {
 
 var hazeValues = [4]uint8{0, 80, 160, 255}
 
+// dimmers says which dimmer channels of a colour light share the brightness with the colours: the one for the whole
+// light, or one for each section. Where a light has several for the same part nobody knows how they work together, so
+// they stay at full and the colours do the dimming.
+func dimmers(channels []config.Channel, secs int) (whole bool, section []bool) {
+	count := make([]int, secs+1)
+	for _, c := range channels {
+		if c.Job == "dimmer" && c.Pixel <= secs {
+			count[max(0, c.Pixel)]++
+		}
+	}
+	section = make([]bool, secs)
+	if count[0] > 0 {
+		return count[0] == 1, section
+	}
+	for i := range section {
+		section[i] = count[i+1] == 1
+	}
+	return false, section
+}
+
 // encodeJobs turns the colours of a zone from XI Booking into channel values, each channel by its job.
 //
 // Lights with sections take that many neighbouring pixels: a section's channel uses its own, a whole-light channel the
-// light's average. Colour lights mix the colour (white taken out when there's a white channel) and hold any dimmer at
-// full; lights without colour put the brightness on the dimmer, or on white or UV when there's no dimmer.
-func encodeJobs(g *img.Image, channels []config.Channel, secs int, lut *[256]uint8, aims [][2]float64, haze int, relay bool) []uint8 {
+// light's average. Colour lights mix the colour (white taken out when there's a white channel) and share the brightness
+// with a dimmer channel (split false: hold it at full); lights without colour put the brightness on the dimmer, or on
+// white or UV when there's no dimmer.
+func encodeJobs(g *light, channels []config.Channel, secs int, lut *curve, split bool, aims [][2]float64, haze int, relay bool) []uint8 {
 	lights := max(1, g.W/secs)
 	out := make([]uint8, 0, lights*len(channels))
 	if lights*secs > g.W {
@@ -108,19 +113,38 @@ func encodeJobs(g *img.Image, channels []config.Channel, secs int, lut *[256]uin
 			hasDimmer = true
 		}
 	}
-	type part struct{ r, g, b, w, lum int }
+	whole, section := false, make([]bool, secs)
+	if mix && split {
+		whole, section = dimmers(channels, secs)
+	}
+	type part struct {
+		r, g, b, w, lum float32
+		dimmer          uint8
+		k               float32 // what the dimmer leaves to the colours
+	}
 	parts := make([]part, secs)
 	for l := range lights {
-		var sum part
+		all := part{dimmer: 255, k: 1}
+		brightest := float32(0)
 		for s := range parts {
 			p := g.Pix[(l*secs+s)*3:]
-			r, gr, b := lut[p[0]], lut[p[1]], lut[p[2]]
-			parts[s] = part{int(r), int(gr), int(b), int(min(r, gr, b)), int(img.Luma(r, gr, b))}
-			sum.r, sum.g, sum.b = sum.r+int(r), sum.g+int(gr), sum.b+int(b)
-			sum.w, sum.lum = sum.w+parts[s].w, sum.lum+parts[s].lum
+			r, gr, b := lut.at(p[0]), lut.at(p[1]), lut.at(p[2])
+			parts[s] = part{r, gr, b, min(r, gr, b), luma(r, gr, b), 255, 1}
+			top := max(r, gr, b)
+			brightest = max(brightest, top)
+			if section[s] {
+				parts[s].dimmer, parts[s].k = splitDimmer(top)
+			}
+			n := float32(secs)
+			all.r, all.g, all.b = all.r+r/n, all.g+gr/n, all.b+b/n
+			all.w, all.lum = all.w+parts[s].w/n, all.lum+parts[s].lum/n
 		}
-		avg := func(n int) int { return int(math.RoundToEven(float64(n) / float64(secs))) }
-		all := part{avg(sum.r), avg(sum.g), avg(sum.b), avg(sum.w), avg(sum.lum)}
+		if whole { // as bright as the brightest section needs
+			all.dimmer, all.k = splitDimmer(brightest)
+			for s := range parts {
+				parts[s].k = all.k
+			}
+		}
 		aim := config.DefaultAim
 		if l < len(aims) {
 			aim = aims[l]
@@ -128,57 +152,57 @@ func encodeJobs(g *img.Image, channels []config.Channel, secs int, lut *[256]uin
 		pan := int(min(max(math.RoundToEven(aim[0]*65535), 0), 65535))
 		tilt := int(min(max(math.RoundToEven(aim[1]*65535), 0), 65535))
 		for _, c := range channels {
-			p := all
+			p := &all
 			if c.Pixel > 0 && c.Pixel <= secs {
-				p = parts[c.Pixel-1]
+				p = &parts[c.Pixel-1]
 			}
-			off := 0
+			off := float32(0)
 			if hasWhite {
 				off = p.w
 			}
-			v := 0
+			v := uint8(0)
 			switch c.Job {
 			case "red":
-				v = p.r - off
+				v = channel((p.r - off) * p.k)
 			case "green":
-				v = p.g - off
+				v = channel((p.g - off) * p.k)
 			case "blue":
-				v = p.b - off
+				v = channel((p.b - off) * p.k)
 			case "white", "uv":
 				switch {
 				case mix && c.Job == "white":
-					v = p.w
+					v = channel(p.w * p.k)
 				case mix:
 				case hasDimmer:
 					v = 255
 				default:
-					v = p.lum
+					v = channel(p.lum)
 				}
 			case "amber":
-				v = amber(p.r, p.g)
+				v = channel(amber(p.r, p.g) * p.k)
 			case "lime":
 			case "dimmer":
-				if v = p.lum; mix {
-					v = 255
+				if v = p.dimmer; !mix {
+					v = channel(p.lum)
 				}
 			case "pan":
-				v = pan >> 8
+				v = uint8(pan >> 8)
 			case "panFine":
-				v = pan & 255
+				v = uint8(pan & 255)
 			case "tilt":
-				v = tilt >> 8
+				v = uint8(tilt >> 8)
 			case "tiltFine":
-				v = tilt & 255
+				v = uint8(tilt & 255)
 			case "haze", "fan":
-				v = int(hazeValues[haze])
+				v = hazeValues[haze]
 			case "relay":
 				if relay {
 					v = 255
 				}
 			default: // shutter (held open), move speed, anything else: the value XI Booking gave
-				v = c.Value
+				v = uint8(min(max(c.Value, 0), 255))
 			}
-			out = append(out, uint8(min(max(v, 0), 255)))
+			out = append(out, v)
 		}
 	}
 	return out

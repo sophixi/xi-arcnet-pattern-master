@@ -214,6 +214,7 @@ func (a *App) Run(stop <-chan struct{}) error {
 func (a *App) everySecond(now time.Time) {
 	if a.net != nil {
 		a.net.Bind(a.eng.Cfg.BindIP)
+		a.net.Sync = a.eng.Cfg.ArtSync && a.eng.Cfg.FPS <= engine.MaxSyncRate
 	}
 	if !a.oldApp {
 		a.updates.tick(now)

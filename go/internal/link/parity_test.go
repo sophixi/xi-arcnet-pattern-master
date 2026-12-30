@@ -125,6 +125,7 @@ func (r *rig) begin(t testing.TB, settings any) {
 	r.out = packets{}
 	r.step(0)
 	e := engine.New(cfg, r.dir, r.out)
+	e.AsPython = true
 	clock := func() float64 { return r.t }
 	e.Clock, e.Mono = clock, clock
 	e.Tracker.Clock = func() float64 { return float64(r.micros.Load()) / 1e6 } // requests in the background read it too
@@ -219,6 +220,9 @@ func (r *rig) compare(t *testing.T, want map[string]any) bool {
 		}
 	}
 	st := asJSON(t, r.status()).(map[string]any)
+	if set, ok := st["settings"].(map[string]any); ok {
+		delete(set, "art_sync") // only here, not in Python
+	}
 	for k, v := range want["status"].(map[string]any) {
 		if k != "zones" {
 			check("status "+k, st[k], v)

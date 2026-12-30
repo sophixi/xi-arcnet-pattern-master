@@ -106,6 +106,15 @@ Also only here: **playlists** (`playlist` in the sync, Dec 28): scenes one after
 
 Different on purpose: after a restart the main picture comes back (the Python app forgets it and shows Noise); the Python app's test mode for its own window isn't here; a paused show really stops (in Python, patterns in Beat sync's areas keep moving); the main picture isn't drawn when no zone shows it.
 
+## What goes to the lights
+
+- **Frame rate:** a DMX line carries at most 44 full frames a second, and the stage's DMXking box puts out 40 unless it's told otherwise. At 60 it drops every third frame, unevenly. **40** is the rate for DMX lights (`fps`, Boxes & zones). The setting stays as it was until someone changes it.
+- **Sync** (`art_sync`, off at first): after each frame an ArtSync tells the boxes to put out every line together (`ArtNet.End`). Sent only at 40 or less, and only to Art-Net's own networks (2.x and 10.x), because it has to be broadcast. A box ignores it while a second program sends to it, and goes on by itself 4 s after the last one, so a console that takes over may wait that long. WLED ignores it. **Not tried on the venue's boxes**, and it isn't known whether the array's 16-port box understands it.
+- **Dimming:** colours and dimmers are worked out in fractions (`engine/light.go`) and rounded once. In whole numbers a light at 20% had 8 steps left.
+- **A light's own dimmer channel** shares the brightness with its colours, half each by the square root (`splitDimmer`): about 135 steps below 20%, and the colour holds. It used to be held at full. The light is the same if the lamp's dimmer is even (linear); a lamp with a curve of its own will look darker in the middle, so look at each kind of light once. A light with two dimmers for the same part keeps them at full, and so does a section's dimmer under a master.
+
+Python has none of this. The comparison tests set `Engine.AsPython`, which rounds the old way and holds dimmers at full.
+
 ## Speed
 
 Drawing one frame on one core of the same 4-core test machine (Dec 27), the array plus zones of 16 colour lights, each with a different pattern. There are 16.7 ms for a frame at 60 a second.
