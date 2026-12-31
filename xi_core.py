@@ -67,6 +67,8 @@ DEFAULT_LOOK = {
     "colors": [],                # up to 4 more colours for a pattern (Dec 28)
     "amounts": [],               # 1-5 for color and each of colors: how much of the pattern it gets
     "colorBy": "brightness",     # where each colour shows: see COLOR_BY
+    "low": 0.0,                  # a pattern's darkest, 0-1 (above 0 it never goes dark), and its brightest
+    "high": 1.0,
     "colorEvery": 0.0,           # seconds between colour changes (0 = the colours stay where they are)
     "colorBlend": "soft",        # "soft" fades from colour to colour, "hard" has clean edges
     "level": 1.0,                # 0-1 brightness of this look
@@ -234,6 +236,11 @@ def normalize_look(look):
         out["turn"], out["offset"] = 0, 1.0
     out["mirror"] = out["mirror"] if out["mirror"] in MIRRORS else "none"
     out["reverse"] = out["reverse"] is True
+    try:
+        out["high"] = clamp(float(out["high"]), 0.0, 1.0)
+        out["low"] = clamp(float(out["low"]), 0.0, out["high"])
+    except (TypeError, ValueError):
+        out["low"], out["high"] = 0.0, 1.0
     if out["pattern"] not in xi_patterns.PATTERNS:
         out["pattern"] = "Noise"
     more = out["colors"] if isinstance(out["colors"], list) else []
@@ -1170,6 +1177,13 @@ class PatternSource:
         self.name = name
         self.path = PATTERN_PREFIX + name
         self.p = xi_patterns.PATTERNS[name]()
+        self.wall = None  # what a WallPattern draws from, for a (rows, cols)
+
+    def wall_of(self, rows, cols):
+        if self.wall is None or self.wall[0] != (rows, cols):
+            s, n = wall_places({}, rows, cols)
+            self.wall = ((rows, cols), SimpleNamespace(**s, d=np.abs(2 * s["a"] - 1), n=n, flip=False))
+        return self.wall[1]
 
     def render(self, dt, cfg, pattern_dt=None):
         W, H = cfg["canvas_w"], cfg["canvas_h"]
@@ -1177,8 +1191,9 @@ class PatternSource:
         sc = cfg["pattern_scale"]
         z = next((z for z in cfg["zones"] if z["enabled"]), None)
         rows, cols = (z["rows"], z["cols"]) if z else (12, 35)
-        if self.p.grid:
-            v = self.p.render(rows, cols, sc)
+        wall = isinstance(self.p, xi_patterns.WallPattern)
+        if self.p.grid or wall:
+            v = self.p.render(self.wall_of(rows, cols), sc) if wall else self.p.render(rows, cols, sc)
             v = cv2.resize(np.ascontiguousarray(v, np.float32), (W, H), interpolation=cv2.INTER_NEAREST)
         else:
             # Smooth patterns: compute at 4x the bulb resolution (not full canvas), then upscale.
@@ -1826,7 +1841,7 @@ class Engine:
                 self.area_frames[shared] = v
         v = v if cls.wall else v[r, c]
         if is_white_only(z["layout"]):
-            grid = np.repeat((255 * v)[..., None], 3, axis=2)
+            grid = np.repeat((255 * (look["low"] + (look["high"] - look["low"]) * v))[..., None], 3, axis=2)
         else:
             colours = dict(look, pal=[hex_to_bgr(c) for c in [look["color"]] + look["colors"]], bg=hex_to_bgr(look["color2"]))
             grid = xi_patterns.colour_lights(v, colours, x, y, unit, cell, self.beat_clock if in_beat else self.colour_clock)
@@ -2316,6 +2331,18 @@ def core_selftest():
     assert paint("time", 1.9) == [1, 1, 1, 1] and paint("time", 2.1) == [0, 0, 0, 0], "all change together"
     assert paint("bars", 0) == [1, 0, 1, 0] and paint("bars", 2.1) == [0, 1, 0, 1], "bars swap"
     assert paint("across", 0)[:3] == [1, 1, 0], "left half, right half"
+    # every pattern also plays as the main picture
+    for name in xi_patterns.PATTERNS:
+        shot = PatternSource(name).render(0.1, normalize_config({}))
+        assert shot.shape == (120, 350, 3) and shot.dtype == np.uint8, name
+    # a brightness range: the colour holds, and a background that isn't black keeps its own colour
+    one = {"pal": [(0, 0, 200)], "bg": (0, 0, 0), "amounts": [1], "colorBy": "brightness", "colorEvery": 0, "colorBlend": "soft", "low": 0.5, "high": 0.8}
+    lit = lambda **more: xi_patterns.colour_lights(np.array([[0.0, 0.5, 1.0]]), dict(one, **more), spots[0][:, :3], spots[1][:, :3], spots[2][:, :3], spots[3][:, :3], 0)[0].round(3).tolist()
+    assert lit() == [[0, 0, 100], [0, 0, 130], [0, 0, 160]], lit()
+    assert lit(bg=(50, 0, 0), low=0.4)[0] == [102, 0, 0] and lit(low=0.0, high=1.0) == [[0, 0, 0], [0, 0, 100], [0, 0, 200]]
+    assert lit(pal=[(0, 0, 200), (200, 0, 0)], amounts=[1, 1], low=1.0, high=1.0) == [[200, 0, 0], [200, 0, 0], [0, 0, 200]], "only the colour moves"
+    look = normalize_look({"low": 0.9, "high": 0.6})
+    assert (look["low"], look["high"]) == (0.6, 0.6) and normalize_look({"low": "x"})["low"] == 0.0
     # turned pictures cover the turned area; mirrored, the bottom bar shows what the top one does
     u, _, rr, cc = turn_places(np.array([0.0, 1.0]), np.array([0.5, 0.5]), 12, 35, 90)
     assert (rr, cc) == (35, 12) and np.allclose(u, 0.5), (rr, cc, u)
