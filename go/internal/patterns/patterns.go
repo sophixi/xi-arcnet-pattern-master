@@ -169,8 +169,8 @@ func centred(rows, cols int) (x, y []float64) {
 	return line(-aspect/2, aspect/2, cols), line(-0.5, 0.5, rows)
 }
 
-// hash01 is a repeatable 0-1 number for a pair of numbers (XI Booking's preview uses the same).
-func hash01(a, b float64) float64 {
+// Hash01 is a repeatable 0-1 number for a pair of numbers (XI Booking's preview uses the same).
+func Hash01(a, b float64) float64 {
 	s := math.Sin(a*127.1+b*311.7) * 43758.5453
 	return s - math.Floor(s)
 }

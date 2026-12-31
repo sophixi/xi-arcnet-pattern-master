@@ -51,6 +51,7 @@ type Look struct {
 	// Left out when unused.
 	Wide        bool               `json:"wide,omitempty"`        // a pattern drawn across the whole venue
 	Beam        map[string]float64 `json:"beam,omitempty"`        // strobe, gobo, focus...: see beam.go
+	Motion      *Motion            `json:"motion,omitempty"`      // heads moving around where they point
 	Pos         map[int][2]float64 `json:"pos,omitempty"`         // heads pointed by hand: pan and tilt, 0-1
 	SpotOf      map[int]string     `json:"spotOf,omitempty"`      // heads on a spot of their own
 	MoveTime    float64            `json:"moveTime,omitempty"`    // seconds heads take to a new place; 0 = at once
@@ -216,6 +217,7 @@ func plainLook(f fields) Look {
 	wide, _ := f["wide"].(bool)
 	out.Wide = wide && out.Mode == "pattern"
 	out.Beam = readBeam(f["beam"])
+	out.Motion = readMotion(f["motion"])
 	return out
 }
 

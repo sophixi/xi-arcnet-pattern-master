@@ -18,17 +18,27 @@ func beamValue(c *config.Channel, look *config.Look) int {
 		}
 		return b.Slots[nearestColour(b.Colors, look.Color)]
 	}
+	at := func(span []int, v float64) int { return span[0] + int(math.RoundToEven(float64(span[1]-span[0])*v)) }
+	if v := look.Beam["scroll"]; b.Kind == "gobo" && v > 0 && b.Scroll != nil {
+		return at(b.Scroll, v)
+	}
 	v, ok := look.Beam[b.Kind]
 	if !ok {
 		return c.Value
 	}
 	if len(b.Slots) > 0 {
 		if i := int(v); i < len(b.Slots) {
+			if s := look.Beam["shake"]; b.Kind == "gobo" && s > 0 && i < len(b.Shake) && b.Shake[i] != nil {
+				return at(b.Shake[i], s)
+			}
 			return b.Slots[i]
 		}
 		return c.Value
 	}
-	return b.From + int(math.RoundToEven(float64(b.To-b.From)*v))
+	if b.Kind == "spin" && b.Back != nil && look.Beam["spinBack"] > 0 {
+		return at(b.Back, v)
+	}
+	return at([]int{b.From, b.To}, v)
 }
 
 // nearestColour is the slot of a colour wheel closest to a colour, whatever its brightness (the dimmer does that part):

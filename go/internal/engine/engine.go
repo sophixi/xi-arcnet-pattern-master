@@ -68,6 +68,7 @@ type Engine struct {
 	colourClock float64 // what colour changes count by, the same for every zone
 	beatClock   float64 // the same bent to the beat: half a second is one beat
 	patternDt   float64
+	motionClock float64 // rounds of the heads' motions at speed 1, the same for every zone
 	pace        float64 // how fast patterns run: 1, or a tapped tempo's share of 120 BPM
 	beatPos     *float64
 	ticks       int
@@ -153,6 +154,8 @@ type zoneState struct {
 	headsTick int      // the frame that was worked out in
 	sweep     float64
 	pointed   [][2]float64 // where its heads point, for the way to a new place
+	facing    [][2]float64 // the same with their motion, as last sent
+	swings    []swing      // their motion; nil until a look has one
 	songFrom  *light       // what it showed when a song's show began or ended, while that fades
 	grid      *light
 	enc       []uint8
@@ -293,6 +296,7 @@ func (e *Engine) Tick(dt float64) {
 	} else {
 		e.patternDt = e.motion(dt)
 		e.colourClock += dt * e.pace
+		e.motionClock += dt * e.tempo() / motionCycle
 		e.beatClock += e.patternDt
 		e.runAutopilot(dt)
 	}

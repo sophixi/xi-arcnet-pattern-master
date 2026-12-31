@@ -342,7 +342,7 @@ func (p *lightning) Draw(v []float64, _, cols int, c Ctx) {
 	}
 }
 
-// ---- made for walls of bars as much as for the array: random choices come from hash01, so the preview makes the same
+// ---- made for walls of bars as much as for the array: random choices come from Hash01, so the preview makes the same
 
 // units is how many whole rows (bars) there are, or single lights when there is only one row, and each light's own.
 func units(rows, cols int) (float64, func(r, k float64) float64) {
@@ -420,9 +420,9 @@ func randomBars(v []float64, rows, cols int, c Ctx) {
 	_, unit := units(rows, cols)
 	each(v, rows, cols, func(r, k float64) float64 {
 		u := unit(r, k)
-		at := c.T*0.9/c.Scale + hash01(u, 3)
+		at := c.T*0.9/c.Scale + Hash01(u, 3)
 		n := math.Floor(at)
-		if hash01(u, n+20) < 0.5 {
+		if Hash01(u, n+20) < 0.5 {
 			return math.Sin(math.Pi * (at - n))
 		}
 		return 0
@@ -433,9 +433,9 @@ func randomBars(v []float64, rows, cols int, c Ctx) {
 func shootingStars(v []float64, rows, cols int, c Ctx) {
 	tail := max(1.2, float64(cols)*0.14) * c.Scale
 	each(v, rows, cols, func(r, k float64) float64 {
-		at := c.T*0.8*(0.7+0.6*hash01(r, 1)) + hash01(r, 2)*9
+		at := c.T*0.8*(0.7+0.6*Hash01(r, 1)) + Hash01(r, 2)*9
 		n := math.Floor(at)
-		if hash01(r, n+10) >= 0.6 {
+		if Hash01(r, n+10) >= 0.6 {
 			return 0
 		}
 		return comet((at-n)*(float64(cols)+tail*4)-k, tail)

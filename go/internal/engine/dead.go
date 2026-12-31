@@ -147,6 +147,20 @@ func (h *headAt) follow(to [2]float64, pace [2]float64, dt float64) {
 	h.to = to
 }
 
+// degreesOf is how far the zone's heads pan and tilt in all.
+func degreesOf(z *config.Zone) [2]float64 {
+	turn := [2]float64{540, 270}
+	for _, c := range z.Channels {
+		switch {
+		case c.Job == "pan" && c.Degrees > 0:
+			turn[0] = c.Degrees
+		case c.Job == "tilt" && c.Degrees > 0:
+			turn[1] = c.Degrees
+		}
+	}
+	return turn
+}
+
 // keepDark turns off every head whose beam may be in a dead zone, from the very values that are about to be sent.
 func (f *frame) keepDark(z *config.Zone, st *zoneState) {
 	n := len(z.Channels)
@@ -154,14 +168,9 @@ func (f *frame) keepDark(z *config.Zone, st *zoneState) {
 		st.heads = nil
 		return
 	}
-	turn, pace := [2]float64{540, 270}, [2]float64{panPace, tiltPace}
+	turn, pace := degreesOf(z), [2]float64{panPace, tiltPace}
 	for _, c := range z.Channels {
-		switch {
-		case c.Job == "pan" && c.Degrees > 0:
-			turn[0] = c.Degrees
-		case c.Job == "tilt" && c.Degrees > 0:
-			turn[1] = c.Degrees
-		case c.Job == "speed" && c.Value != 0:
+		if c.Job == "speed" && c.Value != 0 {
 			pace = [2]float64{slowPace, slowPace}
 		}
 	}
