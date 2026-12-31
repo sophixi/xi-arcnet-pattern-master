@@ -23,6 +23,7 @@ applying a version it POSTs {"applied": …}, so the phone shows "On the lights"
 The network calls run on two background threads (syncs and "applied" on a fast one, so a slow status report or
 download never holds up a tap); everything that touches the engine runs on the main (Tk) thread through tick().
 """
+import base64
 import datetime
 import email.utils
 import hashlib
@@ -58,6 +59,12 @@ MAX_REPORT_TRIES = 20     # XI Booking answered with an error this often: give t
 MAX_REPORTS = 50
 CLOCK_OFF = 5.0           # this PC's clock is trusted for cues when it's within this many seconds of XI Booking's
 TIMEOUT = 8.0
+
+
+# What this version can do, for XI Booking to say "update the lighting PC first" instead of trying (Dec 28).
+KNOWS = ["timeline", "wide", "lights", "flash", "autopilot", "channels", "handover"]
+FAST = ("applied", "channels")  # reports that go on the fast thread; one that's lost isn't sent again
+CHANNELS_EVERY = 0.5
 
 
 def _iso_now():
@@ -132,11 +139,15 @@ class Link:
         self._reports = []
         self._report_n = 0                # how many there have been
         self._sync_report_n = 0           # ... when the sync that's out was asked for
+        self._channels_out = False        # a live channel report is on its way
+        self._channels_next = 0.0
+        self._channels_seq = int(now())   # goes up with every report, also after a restart
+        self._pilot_scene = ""            # what Autopilot was on, to report the next one
         self.push = xi_push.Push(self._push_auth, self._push_wake)
         if cfg["booking_token"]:
             self.state = "paired"
             if self.payload:
-                for k in ("test", "aiming"):  # setting-up steps from before the restart are over
+                for k in ("test", "aiming", "flash", "watch"):  # what someone was holding or looking at, and setting-up steps from before the restart are over
                     self.payload.pop(k, None)
                 self.apply(self.payload, first=True)
                 self.want_media(self.payload.get("media"))
@@ -289,7 +300,7 @@ class Link:
         self._want = want  # one deleted in XI Booking since is no longer asked for
 
     def _send(self, kind, *args):
-        if kind == "applied":
+        if kind in FAST:
             self._fast_jobs.put((kind, args))
             return
         self._busy = True
@@ -315,6 +326,8 @@ class Link:
         self.cfg["link_cache"] = {}
         self.cfg["scenes_sent"] = False
         self.payload = None
+        self.engine.set_autopilot(None)
+        self.engine.handed_over, self.engine.flash, self.engine.watch = False, None, None
         self._reports.clear()
         self.state = "off"
         self.message = "Not connected to XI Booking."
@@ -324,12 +337,16 @@ class Link:
         """Someone changed something on this PC: stop applying XI Booking's changes until handed back."""
         if self.state == "paired" and self.mode != "local":
             self.mode = "local"
+            self.engine.set_autopilot(None)
+            self.engine.flash = None
             self._status_dirty = True
 
     def go_remote(self):
         self.mode = "remote"
         self._status_dirty = True
         if self.payload:
+            for k in ("flash", "watch"):  # long over
+                self.payload.pop(k, None)
             self.apply(self.payload, first=True)
 
     # ------------------------------------------------------------ main thread ----
@@ -347,6 +364,8 @@ class Link:
                     again, self._sync_again = self._sync_again, False
                 if again:
                     self._next_sync = 0  # a push came in while that sync was out: ask again straight away
+            elif kind == "channels":
+                self._channels_out = False
             elif kind != "applied":
                 self._busy = False
             if kind == "sync" and err is None and (self._reports or self._sync_report_n != self._report_n):
@@ -382,8 +401,27 @@ class Link:
                         self._send("download", due[0], self._want[due[0]])
         if self.state == "paired" and t >= self._next_sync and not self._reports:
             self._start_sync()
+        if self.state == "paired":
+            self._send_channels(t)
         changed |= self.fire_due_cues(self.cue_now())
+        on = self.engine.autopilot_scene()
+        if on != self._pilot_scene:
+            self._pilot_scene = on
+            self._status_dirty = True
+            changed = True
         return changed
+
+    def _send_channels(self, t):
+        """The live channel view: twice a second, what went out since the last time."""
+        eng = self.engine
+        if eng.watch and eng.watch_frames and t >= self._channels_next and not self._channels_out:
+            self._channels_next = t + CHANNELS_EVERY
+            self._channels_out = True
+            self._channels_seq += 1
+            frames, eng.watch_frames = eng.watch_frames, []
+            self._send("channels", "POST", DEVICE_PATH, {"channels": {
+                "ip": eng.watch["ip"], "port": eng.watch["port"], "seq": self._channels_seq,
+                "frames": [base64.b64encode(f).decode() for f in frames]}}, self.cfg["booking_token"])
 
     def _run_scan(self):
         """Find boxes: once per request, in local mode too (it only asks who's there, the lights don't change)."""
@@ -432,7 +470,7 @@ class Link:
 
     def _handle(self, kind, res, err):
         t = self.mono()
-        if kind == "applied":
+        if kind in FAST:
             return False  # best effort: the next status report carries the same
         if self.state == "off" or (kind in ("pair_start", "pair_wait") and self.state != "pairing"):
             return False  # an answer to something asked before Disconnect or Cancel
@@ -531,34 +569,49 @@ class Link:
         if isinstance(p.get("setup"), dict):
             self.apply_zone_setup(p["setup"])
         self.apply_setup(p)
+        eng.handed_over = p.get("handedOver") is True  # in local mode too: two senders would fight
+        if isinstance(p.get("venue"), dict):
+            maps = core.venue_maps(p["venue"], cfg["zones"])
+            if maps != eng.venue:
+                eng.venue = maps
+        self._apply_moment(p)
         claim = int(p.get("claim", 0) or 0)
         if claim > cfg["link_claim"]:
             cfg["link_claim"] = claim
             self.mode = "remote"
             self._status_dirty = True
         if self.mode != "remote":
+            eng.flash = None
             return
         self._quick_before, self._quick_name = {}, None  # XI Booking's state is the truth again
-        scene = eng.scene(p.get("sceneId") or "")
+        overrides = p.get("overrides") or {}
+        beat = xi_beat.normalize_beat(p.get("beat")) if "beat" in p else None
+        try:
+            eng.set_autopilot(p.get("autopilot"), overrides.keys(), beat)
+        except (TypeError, ValueError, AttributeError):
+            eng.set_autopilot(None)
+        scene = eng.scene(eng.autopilot_scene() or p.get("sceneId") or "")
         new_scene = scene is not None and (first or scene["id"] != cfg["current_scene"])
         scene_fade = scene["fade"] if scene else 0.0
-        if p.get("sceneFade") is not None:  # Snap on the phone's scene grid (Dec 18)
+        if p.get("sceneFade") is not None and not eng.autopilot:  # Snap on the phone's scene grid (Dec 18)
             try:
                 scene_fade = core.clamp(float(p["sceneFade"]), 0, 10)
             except (TypeError, ValueError):
                 pass
         fade = 0.0 if first else (scene_fade if new_scene else 0.3)
-        overrides = p.get("overrides") or {}
+        if new_scene:
+            eng.scene_start = eng.timeline_start()
         for i, z in enumerate(cfg["zones"]):
-            want = overrides.get(z["id"]) or (scene["looks"].get(z["id"]) if scene else None)
-            if want is not None:
-                eng.set_look(i, want, fade)
+            if overrides.get(z["id"]):
+                eng.set_look(i, overrides[z["id"]], fade)
+            elif scene and z["id"] in scene["looks"]:
+                eng.set_look(i, scene["looks"][z["id"]], fade, eng.scene_start)  # an area that comes back joins in
         cfg["current_scene"] = scene["id"] if scene else ""
         cfg["master_level"] = core.clamp(float(p.get("master", 1.0)), 0, 1)
         cfg["area_levels"] = {str(k): core.clamp(float(v), 0, 1) for k, v in (p.get("areaLevels") or {}).items()}
         eng.blackout = bool(p.get("blackout"))
-        if "beat" in p:
-            eng.beat = xi_beat.normalize_beat(p.get("beat"))
+        if beat:
+            eng.beat = dict(scene["beat"]) if eng.autopilot and scene["beat"] else beat
         self._status_dirty = True
         v = _version_int(p.get("version"))
         if not first and v > self.applied_version and self.cfg["booking_token"]:
@@ -567,6 +620,23 @@ class Link:
             self._send("applied", "POST", DEVICE_PATH, {"applied": {"version": v, "at": _iso_now()}}, self.cfg["booking_token"])
         if self.on_change:
             self.on_change()
+
+    def _apply_moment(self, p):
+        """Things that run out by themselves: the board's Flash and the live channel view."""
+        eng = self.engine
+
+        def until(what):
+            return eng.mono() + core.clamp(float(what.get("secondsLeft", 0)), 0, 120)
+        eng.flash = eng.watch = None
+        try:
+            fl, w = p.get("flash"), p.get("watch")
+            if isinstance(fl, dict) and isinstance(fl.get("zones"), dict):
+                eng.flash = {"zones": {str(z): [int(n) for n in on] if isinstance(on, list) else None
+                                       for z, on in fl["zones"].items()}, "until": until(fl)}
+            if isinstance(w, dict):
+                eng.watch = {"ip": str(w["ip"]), "port": int(w["port"]), "until": until(w)}
+        except (TypeError, ValueError, KeyError):
+            pass
 
     def apply_groups(self, groups):
         """Lights added on XI Booking (Lighting → Lights) become zones here: added, changed and removed to match.
@@ -616,7 +686,7 @@ class Link:
         too, only the fields that were changed, so a change made here at the same time isn't undone."""
         cfg, eng = self.cfg, self.engine
         ips = setup.get("boxes")
-        eng.extra_ips = [ip for ip in ips if isinstance(ip, str) and core.usable_ip(ip)][:32] if isinstance(ips, list) else []
+        eng.extra_ips = [ip for ip in ips if isinstance(ip, str) and core.usable_ip(ip)][:core.MAX_BOXES] if isinstance(ips, list) else []
         made = False
         for e in setup.get("edits") if isinstance(setup.get("edits"), list) else []:
             eid = str(e.get("id") or "")[:60] if isinstance(e, dict) else ""
@@ -726,6 +796,7 @@ class Link:
         for at, c in self.cues():
             if since < at <= t and c["id"] not in self.fired and (hold is None or at >= hold):
                 self.fired.add(c["id"])
+                self._stop_autopilot()
                 if self.engine.apply_scene(c.get("sceneId", "")):
                     self.engine.blackout = False
                     fired = True
@@ -746,6 +817,12 @@ class Link:
             sc = self.engine.scene(scene_id)
             self.payload.update(sceneId=scene_id, overrides={}, blackout=False, sceneFade=None,
                                 **({"beat": dict(sc["beat"])} if sc and sc.get("beat") else {}))
+
+    def _stop_autopilot(self):
+        """A cue or a scene picked by hand wins; XI Booking turns it off too when it records that."""
+        self.engine.set_autopilot(None)
+        if self.payload:
+            self.payload["autopilot"] = None
 
     def _change(self, what):
         self._local_seq += 1
@@ -801,6 +878,7 @@ class Link:
             "target": target,
             "master": int(round(cfg["master_level"] * 100)),
             "blackout": bool(eng.blackout),
+            "handedOver": eng.handed_over,
         }
 
     def apply_local(self, what):
@@ -814,6 +892,7 @@ class Link:
             sc = eng.scene(what.get("sceneId") or "")
             if not sc:
                 return False
+            self._stop_autopilot()
             eng.apply_scene(sc["id"], 0.3 if what.get("snap") else None)
             eng.blackout = False
             self._quick_before, self._quick_name = {}, None
@@ -830,6 +909,8 @@ class Link:
                     before.setdefault(z["id"], dict(z["look"]))
                     eng.set_look(i, look, 0.3)
                     changed[z["id"]] = z["look"]
+                    if eng.autopilot:
+                        eng.autopilot["keep"].add(z["id"])
             self._quick_before, self._quick_name = before, what["name"]
             eng.blackout = False
         elif kind == "back":
@@ -840,7 +921,7 @@ class Link:
                     eng.set_look(i, before[z["id"]], 0.3)
                     changed[z["id"]] = z["look"]
                 elif sc and z["id"] in sc["looks"] and not before:
-                    eng.set_look(i, sc["looks"][z["id"]], 0.3)
+                    eng.set_look(i, sc["looks"][z["id"]], 0.3, eng.scene_start)
                     changed[z["id"]] = z["look"]
             self._quick_before, self._quick_name = {}, None
             eng.blackout = False
@@ -848,6 +929,10 @@ class Link:
             cfg["master_level"] = core.clamp(float(what.get("level", 100)) / 100, 0, 1)
         elif kind == "blackout":
             eng.blackout = bool(what.get("on"))
+        elif kind == "takeBack":  # from the console, also when the internet is down
+            eng.handed_over = False
+            if self.payload:
+                self.payload["handedOver"] = False
         else:
             return False
         if self.payload:  # the saved state, for a restart before XI Booking has recorded this
@@ -875,19 +960,20 @@ class Link:
                 "rows": z["rows"], "cols": z["cols"],
                 "universes": core.fmt_port(u[0]) + (f" to {core.fmt_port(u[-1])}" if len(u) > 1 else ""),
                 "box": eng.nodes.status(z["ip"]) if z["enabled"] else "unknown",
-                "look": z["look"],
+                "look": core.one_look(z["look"]),
                 "source": z["source"],
                 "setup": {k: z[k] for k in core.ZONE_SETUP_FIELDS},
             })
         out = {
             "mode": self.mode,
             "appVersion": self.app_version,
+            "knows": KNOWS,
             "fps": round(getattr(self, "fps", 0) or 0),
             "sceneId": cfg["current_scene"],
             "blackout": bool(eng.blackout),
             "zones": zones,
             # each box once: health, its own name, the universes its outputs are set to, two senders (Dec 17)
-            "boxes": [eng.nodes.box_report(ip) for ip in dict.fromkeys([z["ip"] for z in cfg["zones"] if z["enabled"] and z["ip"]] + eng.extra_ips)][:32],
+            "boxes": [eng.nodes.box_report(ip) for ip in dict.fromkeys([z["ip"] for z in cfg["zones"] if z["enabled"] and z["ip"]] + eng.extra_ips)][:core.MAX_BOXES],
             "media": [os.path.basename(p) for p in core.scan_media(eng.media_dir())][:300],
             "beat": eng.beat_tracker.status(),
             "update": {"checkId": cfg.get("update_check_done", ""), "message": self.update_message[:200],
@@ -1204,6 +1290,117 @@ def link_selftest():
     assert not core.is_strobe(core.normalize_look({"mode": "pattern", "pattern": "Theater Chase"}))
     setup_selftest()
     print("link selftest ok")
+
+
+def show_selftest():
+    """Dec 28's parts of XI Booking's payload: timelines, venue-wide patterns, Flash, Autopilot, the live channel view and
+    handing over to a console."""
+    import tempfile
+    d = tempfile.mkdtemp()
+    cfg = core.normalize_config({"media_folder": d, "booking_token": "t" * 40, "scenes_sent": True, "zones": [
+        dict(core.DEFAULT_ZONE, name="Bar", area="Bar", ip="127.0.0.1", cols=4, layout="RGB", id="bar"),
+        dict(core.DEFAULT_ZONE, name="Hall", area="Hall", ip="127.0.0.1", cols=4, layout="RGB", universe=1, id="hall")]})
+    eng = core.Engine(cfg, d)
+    eng.nodes.close()
+    clock = [1000.0]
+    eng.mono = lambda: clock[0]
+    link = Link(cfg, eng, now=lambda: clock[0])
+    sent = []
+    link._send = lambda kind, *args: sent.append((kind, args))
+
+    def solid(c):
+        return {"mode": "solid", "color": c}
+    red, green, blue = solid("#ff0000"), solid("#00ff00"), solid("#0000ff")
+    line = dict(red, steps=[{"look": red, "loops": 1}, {"look": green, "loops": 1}], cycle=2)
+    scenes = [{"id": "a", "name": "A", "fadeSeconds": 0, "looks": {"bar": line, "hall": line}, "beat": None},
+              {"id": "b", "name": "B", "fadeSeconds": 0, "looks": {"bar": blue, "hall": blue}, "beat": {"on": True, "low": 40, "high": 100}}]
+    base = {"version": "1.0", "sceneId": "a", "scenes": scenes, "overrides": {}, "master": 1.0, "areaLevels": {}, "blackout": False,
+            "cues": [], "claim": 0, "beat": {"on": False}, "autopilot": None, "flash": None, "watch": None, "handedOver": False,
+            "venue": {"rows": 2, "cols": 8, "bars": 8, "len": 1, "gap": [1, 1], "zones": {
+                "bar": {"xy": [[i / 7, 0] for i in range(4)], "at": [[i, 0] for i in range(4)]},
+                "hall": {"xy": [[(4 + i) / 7, 1] for i in range(4)], "at": [[4 + i, 0] for i in range(4)]}}}}
+
+    def get(n, **more):
+        link._handle("sync", dict(base, version=f"{n}.0", changed=True, pollSeconds=5, **more), None)
+
+    def colours():
+        eng.tick(0.0)
+        return ["".join("BGR"[k] for k in range(3) if g[0, 0, k]) for g in eng.zone_grids]
+    get(1)
+    assert set(eng.venue) == {"bar", "hall"} and colours() == ["R", "R"]
+    eng.tick(4.5)
+    assert colours() == ["G", "G"], "the timeline moves on by itself"
+    get(2)
+    assert colours() == ["G", "G"], "the same scene sent again doesn't start over"
+    get(3, overrides={"bar": blue})
+    eng.tick(0.5)
+    assert colours() == ["B", "G"]
+    get(4)
+    eng.tick(0.5)
+    assert colours() == ["G", "G"], "an area back from a change joins the scene where it is"
+    assert "steps" not in link.status()["zones"][0]["look"] and "timeline" in link.status()["knows"]
+
+    # Flash: only while held, never from a saved state
+    get(5, flash={"zones": {"hall": [1]}, "secondsLeft": 8})
+    eng.tick(0.0)
+    assert list(eng.zone_grids[1][0, 1]) == [255] * 3 and list(eng.zone_grids[1][0, 0]) == [0, 255, 0]
+    clock[0] += 9
+    eng.tick(0.0)
+    assert list(eng.zone_grids[1][0, 1]) == [0, 255, 0], "it lets go by itself"
+
+    # Autopilot: at the tapped tempo, leaves areas set by hand alone, stops for a scene picked here
+    pilot = {"bpm": 120, "loops": 1, "scenes": ["a", "b", "gone"]}
+    get(6, autopilot=pilot, overrides={"hall": red})
+    assert link.engine.autopilot_scene() == "a"
+    eng.tick(4.1)
+    link.tick()
+    assert cfg["current_scene"] == "b" and colours()[0] == "B" and colours()[1] == "R" and eng.beat["on"], eng.beat
+    get(7, autopilot=pilot, overrides={"hall": red})
+    assert cfg["current_scene"] == "b" and eng.beat["on"], "a change somewhere doesn't send it back to the first"
+    eng.tick(4.0)
+    assert cfg["current_scene"] == "a" and not eng.beat["on"], "a scene without Beat sync has it as XI Booking set it"
+    link._status_dirty = False
+    link.tick()
+    assert link._status_dirty, "XI Booking hears which scene is on"
+    assert link.apply_local({"kind": "scene", "sceneId": "b", "snap": True}) and eng.autopilot is None
+    link._reports.clear()
+
+    # the live channel view: what really goes out, while someone looks
+    sent.clear()
+    get(8, watch={"ip": "127.0.0.1", "port": 1, "secondsLeft": 30}, overrides={"hall": green})
+    for _ in range(6):
+        clock[0] += 0.11
+        eng.tick(0.1)
+    link.tick()
+    got = [a[2]["channels"] for k, a in sent if k == "channels"]
+    assert len(got) == 1 and got[0]["port"] == 1 and len(got[0]["frames"]) == 6, got
+    assert base64.b64decode(got[0]["frames"][-1])[:6] == bytes([0, 255, 0, 0, 255, 0])
+    clock[0] += 1
+    eng.tick(0.1)
+    link.tick()
+    assert sum(k == "channels" for k, _ in sent) == 1, "one at a time"
+    clock[0] += 60
+    eng.tick(0.1)
+    assert not eng.watch_frames
+
+    # handed over: not one packet, not even a dark one, until it's taken back
+    out = []
+    eng.net.send = lambda ip, port, data: out.append((port, bytes(data)))
+    eng.tick(0.1)
+    assert {p for p, _ in out} == {0, 1}
+    out.clear()
+    get(9, handedOver=True, blackout=True)
+    link.mode = "local"
+    get(10, handedOver=True, blackout=True)
+    eng.tick(0.1)
+    eng.all_dark()
+    assert not out and eng.packets_last_frame == 0 and link.local_snapshot()["handedOver"]
+    again = Link(cfg, eng, now=lambda: clock[0])
+    assert eng.handed_over, "still so after a restart"
+    assert again.apply_local({"kind": "takeBack"}) and again._reports[-1]["body"]["localChange"]["what"] == {"kind": "takeBack"}
+    eng.tick(0.1)
+    assert out and not cfg["link_cache"]["handedOver"]
+    print("show selftest ok")
 
 
 def setup_selftest():

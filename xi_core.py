@@ -67,6 +67,8 @@ DEFAULT_LOOK = {
     "colors": [],                # up to 4 more colours for a pattern (Dec 28)
     "amounts": [],               # 1-5 for color and each of colors: how much of the pattern it gets
     "colorBy": "brightness",     # where each colour shows: see COLOR_BY
+    "low": 0.0,                  # a pattern's darkest, 0-1 (above 0 it never goes dark), and its brightest
+    "high": 1.0,
     "colorEvery": 0.0,           # seconds between colour changes (0 = the colours stay where they are)
     "colorBlend": "soft",        # "soft" fades from colour to colour, "hard" has clean edges
     "level": 1.0,                # 0-1 brightness of this look
@@ -214,6 +216,73 @@ def _amount(v):
 
 
 def normalize_look(look):
+    """Any input as a valid look. Besides DEFAULT_LOOK's fields a look may have (Dec 28, all left out when unused):
+    `wide` (a pattern drawn across the whole venue), `picks` (single lights showing something else), `lightLevels`
+    (single lights' own brightness), and `steps` with `cycle`: a scene's timeline. A look with steps is otherwise the
+    same as its first step. Same rules as XI Booking's src/lib/lighting.ts normalizeLook."""
+    out = _picked_look(look)
+    raw = look.get("steps") if isinstance(look, dict) else None
+    steps = [{"look": _picked_look(st.get("look")), "loops": _whole(st.get("loops"), 1, 1, MAX_LOOPS)}
+             for st in (raw if isinstance(raw, list) else [])[:MAX_STEPS] if isinstance(st, dict)]
+    if not steps:
+        return out
+    own = sum(st["loops"] for st in steps)
+    return dict(steps[0]["look"], steps=steps, cycle=_whole(look.get("cycle"), own, own, MAX_STEPS * MAX_LOOPS))
+
+
+def _whole(v, default, lo, hi):
+    try:
+        return int(clamp(math.floor(float(v) + 0.5), lo, hi))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _picked_look(look):
+    """A look without a timeline: what one step holds."""
+    out = _plain_look(look)
+    if not isinstance(look, dict):
+        return out
+    picks, taken = [], set()
+    for p in (look.get("picks") if isinstance(look.get("picks"), list) else [])[:MAX_PICKS]:
+        if isinstance(p, dict) and isinstance(p.get("lights"), list):
+            lights = sorted({n for n in p["lights"] if type(n) is int and 0 <= n < MAX_LIGHTS} - taken)
+            taken.update(lights)
+            if lights:
+                picks.append({"lights": lights, "look": _plain_look(p.get("look"))})
+    if picks:
+        out["picks"] = picks
+    levels = {}
+    for k, v in (look.get("lightLevels") if isinstance(look.get("lightLevels"), dict) else {}).items():
+        try:
+            n, level = int(k), clamp(float(v), 0.0, 1.0)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= n < MAX_LIGHTS and level < 1:
+            levels[str(n)] = level
+    if levels:
+        out["lightLevels"] = levels
+    return out
+
+
+def one_look(look):
+    """The same look for every light, all the time: no timeline and no single lights."""
+    return {k: v for k, v in look.items() if k in DEFAULT_LOOK or k == "wide"}
+
+
+def step_index(loops, at, cycle):
+    """Which step of a timeline is on `at` loops after it started. `loops` = how long each step stays, `cycle` = the
+    whole scene's length: steps shorter than that play again until it ends, then everything starts over. The same as
+    XI Booking's src/lib/lighting-timeline.ts blockAt."""
+    left = max(0.0, at) % max(1, cycle) % max(1, sum(loops))
+    for i, n in enumerate(loops):
+        if left < n:
+            return i
+        left -= n
+    return 0
+
+
+def _plain_look(look):
+    """One look, for every light alike."""
     out = dict(DEFAULT_LOOK)
     if isinstance(look, dict):
         out.update({k: v for k, v in look.items() if k in DEFAULT_LOOK})
@@ -234,6 +303,11 @@ def normalize_look(look):
         out["turn"], out["offset"] = 0, 1.0
     out["mirror"] = out["mirror"] if out["mirror"] in MIRRORS else "none"
     out["reverse"] = out["reverse"] is True
+    try:
+        out["high"] = clamp(float(out["high"]), 0.0, 1.0)
+        out["low"] = clamp(float(out["low"]), 0.0, out["high"])
+    except (TypeError, ValueError):
+        out["low"], out["high"] = 0.0, 1.0
     if out["pattern"] not in xi_patterns.PATTERNS:
         out["pattern"] = "Noise"
     more = out["colors"] if isinstance(out["colors"], list) else []
@@ -257,11 +331,20 @@ def normalize_look(look):
     except (TypeError, ValueError):
         out["sweep"], out["haze"] = 0, 0
     out["switch"] = out["switch"] if out["switch"] in ("on", "off") else "keep"
+    if out["mode"] == "pattern" and look.get("wide") is True:
+        out["wide"] = True
     return out
 
 
+MAX_STEPS = 24          # looks in one zone's timeline
+MAX_LOOPS = 64          # loops one of them can stay
+LOOP_BEATS = 8          # a loop is two bars...
+LOOP_SECONDS = 4.0      # ... or this long at 120 BPM, which is how the beat clock counts
+MAX_PICKS = 16
+MAX_LIGHTS = 128        # lights in a zone that can be set one by one
 MAX_SECTIONS = 128
 MAX_MAP_CELLS = 64
+MAX_MAP_BARS = 4096     # on a venue-wide layout every light in the building counts as one
 MAP_DETAIL = 2  # soft patterns, pictures and video are drawn this much finer than a layout's grid
 
 
@@ -294,6 +377,39 @@ def zone_lights(z):
     return max(1, z["cols"] // channel_sections(z["channels"])) if z.get("channels") else z["cols"]
 
 
+def light_units(z):
+    """The lights of a zone that can be set one by one, and the pixels each has: (0, 0) for a grid like the main array.
+    A single light with sections counts them. The same as XI Booking's zone `lights`."""
+    if z.get("channels"):
+        n = zone_lights(z)
+        return (n, z["cols"] // n) if n > 1 else (z["cols"], 1)
+    return (z["cols"], 1) if z["rows"] == 1 else (0, 0)
+
+
+VENUE_COLUMNS = 10  # a wall pattern across the whole venue has this many columns
+VENUE = "\0venue"  # the "area" a venue-wide pattern is drawn on: no real one has this name
+
+
+def venue_maps(venue, zones):
+    """The whole venue on one grid (XI Booking's src/lib/lighting-picture.ts pictureForPc): zone id -> a layout like
+    normalize_map's, for patterns that run across every area."""
+    out = {}
+    places = venue.get("zones") if isinstance(venue, dict) else None
+    for z in zones if isinstance(places, dict) else []:
+        at = places.get(z["id"])
+        m = normalize_map(dict(venue, **at), z["rows"] * z["cols"]) if isinstance(at, dict) else None
+        if m:
+            out[z["id"]] = m
+    return out
+
+
+def fold_map(m, mirror):
+    """A venue layout with one half taking the places of the other, across the middle."""
+    def f(v, on):
+        return round(1 - v, 4) if on and v > 0.5 else v
+    return dict(m, xy=[[f(x, mirror in ("sides", "both")), f(y, mirror in ("ends", "both"))] for x, y in m["xy"]])
+
+
 def normalize_map(m, pixels):
     """Where the lights hang (XI Booking's Lights → Layout; src/lib/lighting-layout.ts works it out for a whole area).
     `rows` x `cols` is the grid patterns are drawn on, `xy` each pixel's place on it: 0-1 across and down. Lights of
@@ -310,7 +426,7 @@ def normalize_map(m, pixels):
     try:
         at = [[int(b), int(p)] for b, p in m["at"]]
         bars, length = int(m["bars"]), int(m["len"])
-        if len(at) == pixels and 1 <= bars <= 512 and 1 <= length <= MAX_SECTIONS and all(
+        if len(at) == pixels and 1 <= bars <= MAX_MAP_BARS and 1 <= length <= MAX_SECTIONS and all(
                 0 <= b < bars and 0 <= p < length for b, p in at):
             out.update(bars=bars, len=length, at=at)
         out["gap"] = [clamp(float(g), 1.0, float(MAX_MAP_CELLS)) for g in m["gap"]][:2]
@@ -395,6 +511,8 @@ def wall_places(z, rows, cols):
         n, down = (m["cols"], m["rows"]) if m else (cols, rows)
         if n == 1:
             a, y, n, down = y, a, down, n
+        if z.get("area") == VENUE:  # the grid is finer than the lights: one bar at a time would leave most of it dark
+            n = min(n, VENUE_COLUMNS)
         k = nearest_cell(a, n)
         low = (y > 0.5 if down > 1 else a > 0.5).astype(int)
         if down == 1:
@@ -509,6 +627,8 @@ def is_white_only(layout):
 
 def is_strobe(look):
     """The look flashes (same rule as XI Booking's src/lib/lighting.ts isStrobe)."""
+    if any(is_strobe(x["look"]) for k in ("steps", "picks") for x in look.get(k, ())):
+        return True
     if look["mode"] != "pattern" or look["level"] == 0:
         return False
     if look["pattern"] in ("Static", "Lightning"):
@@ -765,6 +885,7 @@ class ArtNetSender:
 
 
 ARTNET_PORT = 6454
+MAX_BOXES = 128         # boxes watched and reported
 POLL_EVERY = 10.0       # seconds between Art-Net polls
 ANSWER_FRESH = 25.0     # a box that answered within this many seconds counts as answering
 
@@ -882,7 +1003,7 @@ class NodeWatcher:
         if not self.ok:
             return
         now = time.monotonic() if now is None else now
-        for _ in range(64):
+        for _ in range(4 * MAX_BOXES):
             try:
                 pkt, addr = self.sock.recvfrom(1024)
             except (BlockingIOError, OSError):
@@ -993,8 +1114,8 @@ class NodeWatcher:
             # does this PC have an address on the lighting network? None = couldn't tell
             "onNetwork": any(a.startswith("2.") for a in addrs) if addrs else None,
             "boxes": [{"ip": b["ip"], "name": b["name"], "longName": b["longName"], "rdm": b["rdm"],
-                       "outputs": [fmt_port(a) for a in sorted(b["outputs"])][:32], "shared": len(b["macs"]) > 1}
-                      for b in sorted(sc["found"].values(), key=lambda b: tuple(int(n) for n in b["ip"].split(".")))][:32],
+                       "outputs": [fmt_port(a) for a in sorted(b["outputs"])][:MAX_BOXES], "shared": len(b["macs"]) > 1}
+                      for b in sorted(sc["found"].values(), key=lambda b: tuple(int(n) for n in b["ip"].split(".")))][:MAX_BOXES],
         }
         self._close_scan()
         return out
@@ -1170,6 +1291,13 @@ class PatternSource:
         self.name = name
         self.path = PATTERN_PREFIX + name
         self.p = xi_patterns.PATTERNS[name]()
+        self.wall = None  # what a WallPattern draws from, for a (rows, cols)
+
+    def wall_of(self, rows, cols):
+        if self.wall is None or self.wall[0] != (rows, cols):
+            s, n = wall_places({}, rows, cols)
+            self.wall = ((rows, cols), SimpleNamespace(**s, d=np.abs(2 * s["a"] - 1), n=n, flip=False))
+        return self.wall[1]
 
     def render(self, dt, cfg, pattern_dt=None):
         W, H = cfg["canvas_w"], cfg["canvas_h"]
@@ -1177,8 +1305,9 @@ class PatternSource:
         sc = cfg["pattern_scale"]
         z = next((z for z in cfg["zones"] if z["enabled"]), None)
         rows, cols = (z["rows"], z["cols"]) if z else (12, 35)
-        if self.p.grid:
-            v = self.p.render(rows, cols, sc)
+        wall = isinstance(self.p, xi_patterns.WallPattern)
+        if self.p.grid or wall:
+            v = self.p.render(self.wall_of(rows, cols), sc) if wall else self.p.render(rows, cols, sc)
             v = cv2.resize(np.ascontiguousarray(v, np.float32), (W, H), interpolation=cv2.INTER_NEAREST)
         else:
             # Smooth patterns: compute at 4x the bulb resolution (not full canvas), then upscale.
@@ -1444,6 +1573,17 @@ MEDIA_RETRY = 3.0       # seconds before a missing or broken media file is tried
 RELEASE_FRAMES = 3      # dark frames sent to a universe no zone uses any more (UDP can drop one)
 
 
+WATCH_FPS = 10
+MAX_WATCH_FRAMES = 20
+
+
+def autopilot_step(index, beats, loops, scenes):
+    """Autopilot after `beats` beats of scene number `index`: the scene now and the beats it has had."""
+    each = loops * LOOP_BEATS
+    n = int(beats // each)
+    return (index + n) % scenes, beats - n * each
+
+
 def same_content(a, b):
     """Two looks that show the same thing with other settings (brightness, colour, speed)."""
     key = {"pattern": "pattern", "draw": "pixels", "media": "media"}.get(a["mode"])
@@ -1496,6 +1636,20 @@ class Engine:
         self.beat = dict(xi_beat.DEFAULT_BEAT)
         self.beat_tracker = xi_beat.BeatTracker()
         self.beat_listener = None
+        # Dec 28
+        self.venue = {}          # zone id -> its lights on the grid the whole venue shares (venue_maps)
+        self.venue_folds = {}    # (zone id, mirror) -> (its layout, fold_map)
+        self.wide_src = {}       # what a venue-wide picture is made of -> its pattern, one for every zone showing it
+        self.started = {}        # zone id -> beat_clock when its look began, for timelines
+        self.scene_start = 0.0   # the same for the scene: zones that come back to it join where it is
+        self.autopilot = None    # see set_autopilot
+        self._pilot_pos = None
+        self.flash = None        # {"zones": {zone id: lights or None = all}, "until": mono()}: the board's Flash
+        self.watch = None        # {"ip", "port", "until": mono()}: the live channel view on XI Booking
+        self.watch_frames = []   # what went out there since the last report, WATCH_FPS a second
+        self._watch_next = 0.0
+        self.handed_over = False # a console runs the lights: send nothing at all
+        self.mono = time.monotonic
         self.pattern_dt = None   # this tick's pattern time step (beat-locked when the CDJs play)
         self._beat_pos = None
         self.rescan()
@@ -1643,6 +1797,41 @@ class Engine:
             return display_name(self.source.path)
         return self.error or "no media"
 
+    # Autopilot
+    def set_autopilot(self, pilot, keep=(), beat=None):
+        """Go through scenes without anyone touching anything. `pilot` = {"scenes", "loops", "bpm"} or None = off; `keep` =
+        zones someone set by hand, left alone; `beat` = Beat sync for scenes without their own. New settings for the
+        same scenes carry on where it was."""
+        ids = [s for s in (pilot or {}).get("scenes") or [] if self.scene(s)]
+        if not ids:
+            self.autopilot = None
+            return
+        now = self.autopilot
+        on = now["scenes"][now["index"]] if now else None
+        same = on in ids
+        self.autopilot = {"scenes": ids, "index": ids.index(on) if same else 0, "beats": now["beats"] if same else 0.0,
+                          "loops": _whole(pilot.get("loops"), 8, 1, MAX_LOOPS), "keep": set(keep),
+                          "beat": beat, "bpm": clamp(float(pilot.get("bpm") or 120), 30.0, 300.0)}
+
+    def autopilot_scene(self):
+        a = self.autopilot
+        return a["scenes"][a["index"]] if a else ""
+
+    def run_autopilot(self, dt):
+        """On to the next scene when this one's time is up: counted on the DJ's beat when it's heard, else at the
+        tapped tempo."""
+        pos = self.beat_tracker.beats()
+        prev, self._pilot_pos = self._pilot_pos, pos
+        a = self.autopilot
+        if not a:
+            return
+        heard = pos is not None and prev is not None and 0 <= pos - prev <= 2
+        beats = pos - prev if heard else dt * a["bpm"] / 60
+        index, a["beats"] = autopilot_step(a["index"], a["beats"] + beats, a["loops"], len(a["scenes"]))
+        if index != a["index"]:
+            a["index"] = index
+            self.apply_scene(a["scenes"][index], keep=a["keep"], beat=a["beat"])
+
     # zone looks
     def _zone_source(self, zid, slot, key, make):
         cur = self.zone_src.get((zid, slot))
@@ -1675,6 +1864,10 @@ class Engine:
             grid = np.empty((rows, cols, 3), np.uint8)
             grid[:] = c
         elif mode == "pattern":
+            if look.get("wide") and z["id"] in self.venue:
+                m = self.venue_place(z["id"], look["mirror"])
+                grid = self.render_pattern(dict(z, area=VENUE, map=m), dict(look, mirror="none"), slot, dt)
+                return grid.reshape(rows, cols, 3)
             return self.render_pattern(z, look, slot, dt)
         elif mode == "draw":
             st = self._zone_source(z["id"], slot, ("draw", look["pixels"]), lambda: {"scroll": 0.0})
@@ -1706,6 +1899,71 @@ class Engine:
         if look["level"] < 1.0:
             grid = (grid.astype(np.float32) * look["level"]).astype(np.uint8)
         return grid
+
+    def step_now(self, look, start):
+        """The look a timeline that began at `start` is on; any other look is itself."""
+        steps = look.get("steps")
+        if not steps:
+            return look
+        return steps[step_index([st["loops"] for st in steps], (self.beat_clock - start) / LOOP_SECONDS, look["cycle"])]["look"]
+
+    def timeline_start(self):
+        """Now, for a timeline that begins now: on the nearest beat when the DJ's beat is followed."""
+        p = self._beat_pos
+        return self.beat_clock - ((p - math.floor(p + 0.5)) * 60.0 / xi_beat.MOTION_REF_BPM if p is not None else 0.0)
+
+    def render_zone(self, z, look, slot, dt, start):
+        """render_look with everything a look can hold: its timeline, then single lights and their own brightness."""
+        look = self.step_now(look, start)
+        grid = self.render_look(z, look, slot, dt)
+        picks, levels = look.get("picks", ()), look.get("lightLevels", {})
+        n, per = light_units(z)
+        if not n or not (picks or levels):
+            return grid
+        grid = np.array(grid)
+        for k, p in enumerate(picks):
+            own = self.render_look(z, p["look"], f"{slot}/{k}", dt)
+            for i in p["lights"]:
+                if i < n:
+                    grid[0, i * per:(i + 1) * per] = own[0, i * per:(i + 1) * per]
+        for i, level in levels.items():
+            at = slice(int(i) * per, (int(i) + 1) * per)
+            grid[0, at] = (grid[0, at].astype(np.float32) * level).astype(np.uint8)
+        return grid
+
+    def flashed(self, z, grid):
+        """The board's Flash: the lights held down at full white (times the master), until let go or time runs out."""
+        fl = self.flash
+        if not fl or z["id"] not in fl["zones"] or self.mono() >= fl["until"]:
+            return grid
+        full, lights = int(255 * self.cfg["master_level"]), fl["zones"][z["id"]]
+        n, per = light_units(z)
+        if lights is None or not n:
+            return np.full_like(grid, full)
+        grid = np.array(grid)
+        for i in lights:
+            if 0 <= i < n:
+                grid[0, i * per:(i + 1) * per] = full
+        return grid
+
+    def venue_place(self, zid, mirror):
+        """A zone's lights on the venue's grid, mirrored; worked out again only when the venue changes."""
+        m = self.venue[zid]
+        if mirror == "none":
+            return m
+        had = self.venue_folds.get((zid, mirror))
+        if had is None or had[0] is not m:
+            had = self.venue_folds[(zid, mirror)] = (m, fold_map(m, mirror))
+        return had[1]
+
+    def _wide_source(self, key, name, cls):
+        """The pattern behind a venue-wide picture. It belongs to no zone, so it carries on when some areas change, and
+        the same pattern with new settings starts from where the last one was."""
+        p = self.wide_src.get(key)
+        if p is None:
+            same = [q for (n, _), q in self.wide_src.items() if n == name]
+            p = self.wide_src[key] = copy.deepcopy(same[-1]) if same else cls()
+        return p
 
     def mirrored(self, z, mirror):
         """mirror_places for a zone, worked out again only when its layout changes."""
@@ -1791,14 +2049,18 @@ class Engine:
             if place and not cls.grid:
                 rows, cols = (1 if rows == 1 else rows * MAP_DETAIL), (1 if cols == 1 else cols * MAP_DETAIL)
             r, c = nearest_cell(v, rows), nearest_cell(u, cols)
-        in_beat = self.pattern_dt is not None and self.in_beat(z)
+        wide = z["area"] == VENUE  # one picture everywhere, so it can't move to the beat in some areas only
+        in_beat = self.pattern_dt is not None and (self.beat["on"] if wide else self.in_beat(z))
         # lights of one area with a layout and the same pattern share one picture, so it runs across all of them
         shared = (z["area"], slot, rows, cols, look["pattern"], look["speed"], look["scale"], turn, look["reverse"], look["offset"]) if place else None
+        if wide:
+            shared = (look["pattern"], shared[2:])
         v = self.area_frames.get(shared) if place else None
+        source = lambda: self._wide_source(shared, look["pattern"], cls) if wide else self._zone_source(z["id"], slot, ("pattern", look["pattern"]), cls)
         if cls.wall:  # worked out light by light; the area shares the clock instead of a picture
             clock = v
             if clock is None:
-                p = self._zone_source(z["id"], slot, ("pattern", look["pattern"]), cls)
+                p = source()
                 p.step(self.pattern_dt if in_beat else dt, look["speed"])
                 clock = p.t
                 if place:
@@ -1807,7 +2069,7 @@ class Engine:
             draw.t = clock
             v = np.clip(draw.render(self.wall_of(z, mirror, flip), look["scale"]), 0, 1).astype(np.float32)
         elif v is None:
-            p = self._zone_source(z["id"], slot, ("pattern", look["pattern"]), cls)
+            p = source()
             p.upright = bool(place) or bool(cls.along and turn % 180)
             p.gap, p.offset, p.across = gap, look["offset"], across
             p.step(self.pattern_dt if in_beat else dt, look["speed"])
@@ -1826,64 +2088,90 @@ class Engine:
                 self.area_frames[shared] = v
         v = v if cls.wall else v[r, c]
         if is_white_only(z["layout"]):
-            grid = np.repeat((255 * v)[..., None], 3, axis=2)
+            grid = np.repeat((255 * (look["low"] + (look["high"] - look["low"]) * v))[..., None], 3, axis=2)
         else:
             colours = dict(look, pal=[hex_to_bgr(c) for c in [look["color"]] + look["colors"]], bg=hex_to_bgr(look["color2"]))
             grid = xi_patterns.colour_lights(v, colours, x, y, unit, cell, self.beat_clock if in_beat else self.colour_clock)
         grid = np.clip(grid + 0.5, 0, 255).astype(np.uint8)
         return (grid.astype(np.float32) * look["level"]).astype(np.uint8) if look["level"] < 1.0 else grid
 
-    def set_look(self, zone_index, look, fade=0.0):
-        """Change one zone's look, fading from the old one over `fade` seconds."""
+    def set_look(self, zone_index, look, fade=0.0, start=None):
+        """Change one zone's look, fading from the old one over `fade` seconds. `start`: when its timeline began, for a
+        zone joining a scene that's already on (nothing = now)."""
         z = self.cfg["zones"][zone_index]
         new = normalize_look(look)
         old = z["look"]
-        if new == old:
-            return
         zid = z["id"]
+        if new == old:
+            if start is not None:
+                self.started[zid] = start
+            return
+        began = self.started.get(zid, 0.0)
+        loops = [[st["loops"] for st in lk.get("steps", ())] for lk in (old, new)]
+        if start is None:  # a slider nudged while a timeline plays doesn't send it back to its first step
+            start = began if loops[0] and loops[0] == loops[1] else self.timeline_start()
+        self.started[zid] = start
+        was, now = self.step_now(old, began), self.step_now(new, self.started[zid])  # what the timelines are on
+        whole = not any(k in lk for k in ("steps", "picks", "lightLevels") for lk in (old, new))
         self.drop_source(zid, "old")  # from a fade that hadn't finished
         self.fades.pop(zid, None)
         if fade > 0:
-            fd = {"from": old, "t": 0.0, "dur": float(fade)}
+            fd = {"from": old, "start": began, "t": 0.0, "dur": float(fade)}
             cur = self.zone_src.get((zid, "cur"))
-            if cur and same_content(old, new) and old["mode"] == "media":
+            if cur and whole and same_content(old, new) and old["mode"] == "media":
                 # the same video or picture keeps playing (it can't play twice at once): only its brightness fades
                 fd["level_only"] = True
             elif cur:
                 # the old look plays on while it fades out. The same pattern or words in other settings carry on from
                 # where they are, instead of starting again at every nudge of a slider.
-                self.zone_src[(zid, "old")] = self.zone_src.pop((zid, "cur"))
-                if same_content(old, new):
-                    self.zone_src[(zid, "cur")] = copy.deepcopy(cur)
+                parts = [("", was)] + [(f"/{k}", p["look"]) for k, p in enumerate(was.get("picks", ()))]
+                had = []
+                for slot, lk in parts:
+                    src = self.zone_src.pop((zid, "cur" + slot), None)
+                    if src:
+                        self.zone_src[(zid, "old" + slot)] = src
+                        had.append((lk, src))
+                self.drop_source(zid, "cur")  # single lights a timeline has moved on from
+                for slot, lk in [("", now)] + [(f"/{k}", p["look"]) for k, p in enumerate(now.get("picks", ()))]:
+                    src = next((q for o, q in had if same_content(o, lk) and lk["mode"] != "media"), None)
+                    if src:
+                        self.zone_src[(zid, "cur" + slot)] = copy.deepcopy(src)
             self.fades[zid] = fd
         z["look"] = new
 
+    def _sources(self, zid, slot):
+        """The keys of a zone's sources in one slot: "cur", and "cur/0", "cur/1"... for its single lights."""
+        return [k for k in self.zone_src if k[0] == zid and k[1].split("/")[0] == slot]
+
     def drop_source(self, zid, slot):
-        src = self.zone_src.pop((zid, slot), None)
-        if src and hasattr(src[1], "close"):
-            src[1].close()
+        for key in self._sources(zid, slot):
+            src = self.zone_src.pop(key)
+            if hasattr(src[1], "close"):
+                src[1].close()
 
     def forget_zone(self, zid):
         """A zone is gone: let go of its files and what was remembered about it."""
         for slot in ("cur", "old"):
             self.drop_source(zid, slot)
-        for d in (self.fades, self.relay_state, self.sweep_t):
+        for d in (self.fades, self.relay_state, self.sweep_t, self.started):
             d.pop(zid, None)
 
     def scene(self, scene_id):
         return next((sc for sc in self.cfg["scenes"] if sc["id"] == scene_id), None)
 
-    def apply_scene(self, scene_id, fade=None):
-        """Play a scene: zones it names take its looks; the rest keep theirs."""
+    def apply_scene(self, scene_id, fade=None, keep=(), beat=None):
+        """Play a scene: zones it names take its looks; the rest, and the ones in `keep`, keep theirs. `beat` = Beat
+        sync when the scene has none of its own (nothing = as it is)."""
         sc = self.scene(scene_id)
         if not sc:
             return False
         f = sc["fade"] if fade is None else fade
+        self.scene_start = self.timeline_start()
         for i, z in enumerate(self.cfg["zones"]):
-            if z["id"] in sc["looks"]:
-                self.set_look(i, sc["looks"][z["id"]], f)
-        if sc.get("beat"):
-            self.beat = dict(sc["beat"])
+            if z["id"] in sc["looks"] and z["id"] not in keep:
+                self.set_look(i, sc["looks"][z["id"]], f, self.scene_start)
+        if sc.get("beat") or beat:
+            self.beat = dict(sc.get("beat") or beat)
         self.cfg["current_scene"] = sc["id"]
         return True
 
@@ -1912,7 +2200,7 @@ class Engine:
             if k >= 1.0:
                 self.fades.pop(zid, None)
             fd = None
-        grid = self.render_look(z, look, "cur", dt)
+        grid = self.render_zone(z, look, "cur", dt, self.started.get(zid, 0.0))
         if fd:
             fd["t"] += dt
             k = min(1.0, fd["t"] / fd["dur"]) if fd["dur"] > 0 else 1.0
@@ -1920,7 +2208,7 @@ class Engine:
                 self.fades.pop(zid, None)
                 self.drop_source(zid, "old")
             else:
-                prev = self.render_look(z, fd["from"], "old", dt).astype(np.float32)
+                prev = self.render_zone(z, fd["from"], "old", dt, fd["start"]).astype(np.float32)
                 grid = (prev + (grid.astype(np.float32) - prev) * k + 0.5).astype(np.uint8)
         level = z["brightness"] * self.cfg["master_level"] * self.cfg["area_levels"].get(z["area"], 1.0)
         level *= self.beat_factor(z)
@@ -1960,6 +2248,7 @@ class Engine:
             self.pattern_dt = self.motion_dt(dt)
             self.colour_clock += dt
             self.beat_clock += self.pattern_dt
+            self.run_autopilot(dt)
             if not self.test_mode and self.source:
                 try:
                     follow_in_beat = any(self.in_beat(z) for z in cfg["zones"]
@@ -1994,14 +2283,14 @@ class Engine:
             elif aiming:
                 grid = np.full((1, z["cols"], 3), 255, np.uint8)  # beams on so people can see where they point
             else:
-                grid = self.zone_output(i, z, step)
+                grid = self.flashed(z, self.zone_output(i, z, step))
             if self.blackout:
                 grid = np.zeros_like(grid)
             self.zone_grids.append(grid)
             if zone_problems(z):
                 continue
             if z["channels"]:
-                look = z["look"]
+                look = self.step_now(z["look"], self.started.get(z["id"], 0.0))
                 if look["switch"] in ("on", "off"):
                     self.relay_state[z["id"]] = look["switch"] == "on"
                 enc = encode_jobs(grid, z["channels"], lut, self.aims_for(z, look, step), look["haze"] if look["mode"] != "off" else 0,
@@ -2020,6 +2309,14 @@ class Engine:
                 end = min(512, start + len(data))
                 entry[0][start:end] = data[:end - start]
                 entry[1] = max(entry[1], end)
+        self.wide_src = {k: p for k, p in self.wide_src.items() if k in self.area_frames}
+        if self.handed_over:
+            # A console runs the lights. One frame from here would be mixed in with its own, so nothing goes out: no
+            # look, no dark frame, no blackout. The boxes hold what they had until the console starts.
+            self.releasing.clear()
+            self.packets_last_frame = 0
+            self.nodes.tick(self.poll_ips())
+            return
         if self.blackout:
             # True blackout: full 512-channel zero frames to every universe any zone uses,
             # enabled or not, so no channel on the node is left holding an old value.
@@ -2048,8 +2345,19 @@ class Engine:
         for (ip, addr), (buf, used) in buffers.items():
             self.net.send(ip, addr, bytes(buf[:used]))
         self.net.end_frame()
+        self.keep_watch(buffers)
         self.packets_last_frame = len(buffers)
         self.nodes.tick(self.poll_ips())
+
+    def keep_watch(self, buffers):
+        """The live channel view: keep a copy of what just went out on the universe someone is looking at."""
+        w, t = self.watch, self.mono()
+        if not w or t >= w["until"]:
+            self.watch_frames.clear()
+        elif t >= self._watch_next:
+            self._watch_next = max(self._watch_next + 1 / WATCH_FPS, t)
+            buf, used = buffers.get((w["ip"], w["port"]), (b"", 0))
+            self.watch_frames = (self.watch_frames + [bytes(buf[:used])])[-MAX_WATCH_FRAMES:]
 
     def preview_canvas(self):
         """Canvas as shown in the source preview (tinted when colour is in use)."""
@@ -2058,6 +2366,8 @@ class Engine:
         return self.adjusted
 
     def all_dark(self):
+        if self.handed_over:
+            return
         bo, self.blackout = self.blackout, True
         for _ in range(3):  # UDP: send a few times so one dropped packet can't leave lights on
             self.tick(0)
@@ -2316,6 +2626,18 @@ def core_selftest():
     assert paint("time", 1.9) == [1, 1, 1, 1] and paint("time", 2.1) == [0, 0, 0, 0], "all change together"
     assert paint("bars", 0) == [1, 0, 1, 0] and paint("bars", 2.1) == [0, 1, 0, 1], "bars swap"
     assert paint("across", 0)[:3] == [1, 1, 0], "left half, right half"
+    # every pattern also plays as the main picture
+    for name in xi_patterns.PATTERNS:
+        shot = PatternSource(name).render(0.1, normalize_config({}))
+        assert shot.shape == (120, 350, 3) and shot.dtype == np.uint8, name
+    # a brightness range: the colour holds, and a background that isn't black keeps its own colour
+    one = {"pal": [(0, 0, 200)], "bg": (0, 0, 0), "amounts": [1], "colorBy": "brightness", "colorEvery": 0, "colorBlend": "soft", "low": 0.5, "high": 0.8}
+    lit = lambda **more: xi_patterns.colour_lights(np.array([[0.0, 0.5, 1.0]]), dict(one, **more), spots[0][:, :3], spots[1][:, :3], spots[2][:, :3], spots[3][:, :3], 0)[0].round(3).tolist()
+    assert lit() == [[0, 0, 100], [0, 0, 130], [0, 0, 160]], lit()
+    assert lit(bg=(50, 0, 0), low=0.4)[0] == [102, 0, 0] and lit(low=0.0, high=1.0) == [[0, 0, 0], [0, 0, 100], [0, 0, 200]]
+    assert lit(pal=[(0, 0, 200), (200, 0, 0)], amounts=[1, 1], low=1.0, high=1.0) == [[200, 0, 0], [200, 0, 0], [0, 0, 200]], "only the colour moves"
+    look = normalize_look({"low": 0.9, "high": 0.6})
+    assert (look["low"], look["high"]) == (0.6, 0.6) and normalize_look({"low": "x"})["low"] == 0.0
     # turned pictures cover the turned area; mirrored, the bottom bar shows what the top one does
     u, _, rr, cc = turn_places(np.array([0.0, 1.0]), np.array([0.5, 0.5]), 12, 35, 90)
     assert (rr, cc) == (35, 12) and np.allclose(u, 0.5), (rr, cc, u)
@@ -2556,6 +2878,79 @@ def core_selftest():
     w.close()
     xi_beat.beat_selftest()
     print("core selftest ok")
+
+
+def show_selftest():
+    """Timelines, single lights and venue-wide patterns (Dec 28)."""
+    import tempfile
+    red, blue = {"mode": "solid", "color": "#ff0000"}, {"mode": "solid", "color": "#0000ff"}
+    chase = {"mode": "pattern", "pattern": "Plasma", "color": "#00ff00"}
+    # checking what comes in
+    assert normalize_look(red) == dict(DEFAULT_LOOK, amounts=[1], **red), "an ordinary look has no new fields"
+    lk = normalize_look({"steps": [{"look": dict(red, picks=[{"lights": [2, 2, -1, "x", True, 500], "look": blue}, {"lights": [2], "look": red}],
+                                                 lightLevels={"1": 0.5, "0": 1, "x": 0.2, "3": "bad"}), "loops": 2.4},
+                                   "junk", {"look": dict(chase, wide=True), "loops": 999}], "cycle": 3})
+    assert lk["color"] == "#ff0000" and [st["loops"] for st in lk["steps"]] == [2, MAX_LOOPS] and lk["cycle"] == 2 + MAX_LOOPS
+    assert [p["lights"] for p in lk["picks"]] == [[2]] and lk["lightLevels"] == {"1": 0.5} and lk["steps"][1]["look"]["wide"] is True
+    assert normalize_look(lk) == lk and one_look(lk)["color"] == "#ff0000" and "steps" not in one_look(lk)
+    assert "wide" not in normalize_look(dict(red, wide=True)) and "steps" not in normalize_look({"steps": []})
+    assert is_strobe(normalize_look({"steps": [{"look": {"mode": "pattern", "pattern": "Static"}}]}))
+    # where a timeline is: 2 loops, then 1, in a scene of 4
+    assert [step_index([2, 1], t, 4) for t in (0, 1.9, 2, 2.9, 3, 3.9, 4, 6)] == [0, 0, 1, 1, 0, 0, 0, 1]
+    assert autopilot_step(1, 64.5, 4, 3) == (0, 0.5) and autopilot_step(1, 10, 4, 3) == (1, 10)
+
+    def zone(zid, **kw):
+        return dict(DEFAULT_ZONE, ip="127.0.0.1", id=zid, layout="RGB", **kw)
+    rgb = [{"job": j, "pixel": p} for p in (1, 2) for j in ("red", "green", "blue")]
+    cfg = normalize_config({"media_folder": tempfile.mkdtemp(), "zones": [
+        zone("grid", rows=4, cols=6), zone("row", cols=3, universe=1), zone("bars", cols=4, universe=2, channels=rgb)]})
+    grid, row, bars = cfg["zones"]
+    assert [light_units(z) for z in (grid, row, bars)] == [(0, 0), (3, 1), (2, 2)]
+    eng = Engine(cfg, cfg["media_folder"])
+    eng.nodes.close()
+    places = [[(i % 6) / 5, (i // 6) / 8] for i in range(24)] + [[x, 0.75] for x in (0, 0.5, 1)] + [[x, 1] for x in (0, 0.2, 0.8, 1)]
+    venue = {"rows": 9, "cols": 12, "bars": 31, "len": 1, "gap": [2.2, 2], "zones": {}}
+    for z, a, b in ((grid, 0, 24), (row, 24, 27), (bars, 27, 31)):
+        venue["zones"][z["id"]] = {"xy": places[a:b], "at": [[i, 0] for i in range(a, b)]}
+    eng.venue = venue_maps(venue, cfg["zones"])
+    assert set(eng.venue) == {"grid", "row", "bars"}
+    # one light on its own, and one turned down
+    eng.set_look(2, dict(red, picks=[{"lights": [1, 9], "look": blue}], lightLevels={"0": 0.5}))
+    eng.set_look(0, dict(red, picks=[{"lights": [0], "look": blue}]))
+    eng.tick(0.05)
+    assert eng.zone_grids[2][0].tolist() == [[0, 0, 127]] * 2 + [[255, 0, 0]] * 2, eng.zone_grids[2]
+    assert (eng.zone_grids[0] == [0, 0, 255]).all(), "a grid goes as a whole"
+    # a wide pattern: the array, the row and the bars show parts of one picture
+    wide = dict(chase, pattern="Wipe", wide=True, mirror="sides")
+    for i in range(3):
+        eng.set_look(i, wide)
+    for _ in range(9):
+        eng.tick(0.1)
+    assert len(eng.wide_src) == 1 and eng.zone_grids[0].shape == (4, 6, 3)
+    g = eng.zone_grids[0][..., 1].astype(int)
+    assert abs(g - g[:, ::-1]).max() <= 1, "mirrored across the venue"
+    at = next(iter(eng.wide_src.values())).t
+    eng.set_look(0, red, 0.3)
+    eng.set_look(1, dict(wide, speed=2), 0.3)
+    eng.tick(0.1)
+    assert {round(p.t - at, 3) for p in eng.wide_src.values()} == {0.1, 0.3}, "carries on when an area leaves or changes speed"
+    for _ in range(4):
+        eng.tick(0.1)
+    # a slider nudged on a running timeline doesn't send it back to the start; its patterns carry on too
+    steps = [{"look": red, "loops": 1}, {"look": chase, "loops": 1}]
+    eng.set_look(1, {"steps": steps})
+    for _ in range(45):
+        eng.tick(0.1)
+    src = eng.zone_src[("row", "cur")][1]
+    assert eng.zone_grids[1][..., 2].max() == 0 and 0.3 < src.t < 0.7
+    eng.set_look(1, {"steps": [dict(st, look=dict(st["look"], level=0.5)) for st in steps]}, 0.3)
+    eng.tick(0.1)
+    assert eng.zone_src[("row", "cur")][1].t > src.t - 0.01 and ("row", "old") in eng.zone_src
+    for _ in range(36):
+        eng.tick(0.1)
+    assert eng.zone_grids[1][0, 0].tolist() == [0, 0, 127], "and round again"
+    eng.net.sock.close()
+    print("show engine selftest ok")
 
 
 # ---------------------------------------------------------------- headless --

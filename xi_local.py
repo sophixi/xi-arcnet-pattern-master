@@ -226,8 +226,8 @@ def read_tap(body):
         return {"kind": "scene", "sceneId": body["sceneId"], "snap": body.get("snap") is True}
     if kind == "colour" and isinstance(body.get("name"), str):
         return {"kind": "colour", "name": body["name"][:40], "target": str(body.get("target") or "*")[:40]}
-    if kind == "back":
-        return {"kind": "back"}
+    if kind in ("back", "takeBack"):
+        return {"kind": kind}
     if kind == "master":
         try:
             return {"kind": "master", "level": int(max(0, min(100, round(float(body.get("level"))))))}
@@ -262,6 +262,7 @@ input[type=range]{width:220px}.danger{border-color:#dc2626;color:#fecaca}
 <h1>Lights</h1><p>The lighting PC's own page, for when the internet is down.</p>
 <div id="login" hidden><p>Type the local PIN.</p><div class="row"><input id="pin" type="password" inputmode="numeric" autocomplete="off" maxlength="6"><button id="go">Open</button></div></div>
 <div id="app" hidden>
+<div class="row" id="handed" hidden><p>A console is running the lights. Nothing here reaches them until you take them back.</p><button id="takeback" class="danger">Take the lights back</button></div>
 <div class="row"><label><input type="checkbox" id="snap"> Snap (0.3 s)</label>
 <span>Quick colours on <select id="target"></select></span></div>
 <div class="colours" id="colours"></div>
@@ -286,6 +287,7 @@ function render(){
  var back=el("button","","Back to scene");back.onclick=function(){tap({kind:"back"},"The scene")};co.appendChild(back);
  var t=$("target");if(!t.options.length){S.targets.forEach(function(x){var o=el("option","",x==="*"?"Whole room":x);o.value=x;t.appendChild(o)});t.value=S.target}
  $("master").value=S.master;$("mv").textContent=S.master+"%";
+ $("handed").hidden=!S.handedOver;
  $("blackout").textContent=S.blackout?"End blackout":"Blackout";
 }
 function load(){fetch("/state",{credentials:"same-origin"}).then(function(r){if(r.status==401){show(false);return null}return r.json()}).then(function(j){if(!j)return;S=j;show(true);render()}).catch(function(){msg("Can't reach the lighting PC. Check you're on the staff Wi-Fi.")})}
@@ -293,6 +295,7 @@ $("go").onclick=function(){post("/login",{pin:$("pin").value}).then(function(){$
 $("pin").onkeydown=function(e){if(e.key==="Enter")$("go").click()};
 $("master").onchange=function(){tap({kind:"master",level:Number($("master").value)},"Master "+$("master").value+"%")};
 $("master").oninput=function(){$("mv").textContent=$("master").value+"%"};
+$("takeback").onclick=function(){if(confirm("Take the lights back? Stop the console first, or the two will fight."))tap({kind:"takeBack"},"The lights")};
 $("blackout").onclick=function(){var on=!S.blackout;if(on&&!confirm("Black out every light in the room?"))return;tap({kind:"blackout",on:on},on?"Blackout":"The lights")};
 load();setInterval(function(){if(!$("app").hidden)load()},5000);
 </script></body></html>
