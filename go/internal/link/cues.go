@@ -95,6 +95,7 @@ func (l *Link) fireCues(t time.Time) {
 		} else if !l.playScene(c.SceneID, nil) {
 			continue
 		}
+		l.eng.ByItself(nil) // nobody pressed anything: lights that wait for a person stay dark
 		l.report(&report{cue: c.ID, change: l.change(played)})
 	}
 }
@@ -309,6 +310,7 @@ func (l *Link) Tap(t Tap) bool {
 			fade = new(changeFade)
 		}
 		l.playScene(t.SceneID, fade)
+		e.ByPerson()
 	case "colour":
 		i := slices.IndexFunc(l.colours(), func(c QuickColour) bool { return c.Name == t.Name })
 		if i < 0 {
@@ -329,6 +331,7 @@ func (l *Link) Tap(t Tap) bool {
 			}
 			e.SetLook(z, look, changeFade, nil)
 			changed[z.ID] = look
+			e.ByPerson(z.ID)
 			if e.Autopilot != nil {
 				e.Autopilot.Keep[z.ID] = true
 			}

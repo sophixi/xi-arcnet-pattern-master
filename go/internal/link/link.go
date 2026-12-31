@@ -124,7 +124,9 @@ type Link struct {
 	addresses   []string
 	nextAddress float64
 	testID      string
-	tapID       string // the tapped tempo followed now
+	press       map[string]string // zone id -> the last time a person started it
+	lampID      map[string]string // zone id -> the last lamp command done
+	tapID       string            // the tapped tempo followed now
 	scanAsked   string
 	scan        *boxes.Scan
 	consoles    []boxes.Console // who has the stage
@@ -168,7 +170,7 @@ func (l *Link) start() {
 	if s := savedState(l.eng.Cfg.LinkCache); s != nil {
 		l.keep(s)
 		// what someone was holding or looking at, and setting-up steps from before the restart, are over
-		s.Test, s.Aiming, s.Flash, s.Watch = nil, nil, nil, nil
+		s.Test, s.Aiming, s.Flash, s.Watch, s.Lamps = nil, nil, nil, nil, nil
 		if s.Songs != nil {
 			s.Songs.Play = nil // where it was isn't known; the first answer says
 		}

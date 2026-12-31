@@ -87,7 +87,11 @@ func (l *Link) apply(first bool) {
 	if first {
 		fade = 0
 	}
+	if restart && e.Autopilot != nil {
+		e.ByItself(keep)
+	}
 	e.Show(sc, restart, own, fade)
+	l.pressed(s, first)
 	cfg.MasterLevel = 1
 	if s.Master != nil {
 		cfg.MasterLevel = clamp(*s.Master, 0, 1)
@@ -111,6 +115,27 @@ func (l *Link) apply(first bool) {
 			l.server.post(token, map[string]any{"applied": map[string]any{"version": v, "at": at}, "sentAt": stamp(l.now())})
 			return func() {} // the next status report says the same
 		})
+	}
+}
+
+// pressed starts the lights that wait for a person, when XI Booking says someone just played or changed something on
+// them. It only says so for a minute, so a press from before this PC was on doesn't count. first = a restart or
+// Back to remote: not someone starting them.
+func (l *Link) pressed(s *State, first bool) {
+	if s.Groups == nil {
+		return
+	}
+	for _, g := range *s.Groups {
+		if g.Pressed == "" || l.press[g.ID] == g.Pressed {
+			continue
+		}
+		if l.press == nil {
+			l.press = map[string]string{}
+		}
+		l.press[g.ID] = g.Pressed
+		if !first {
+			l.eng.ByPerson(g.ID)
+		}
 	}
 }
 
@@ -181,14 +206,14 @@ func (l *Link) applyMoment(s *State) {
 	until := func(seconds float64) float64 { return e.Mono() + clamp(seconds, 0, maxHeld) }
 	e.Flash, e.Watch = nil, nil
 	if s.Flash != nil {
-		e.Flash = &engine.Flash{Zones: s.Flash.Zones, Until: until(s.Flash.SecondsLeft)}
+		e.Flash = &engine.Flash{Zones: s.Flash.Zones, Until: until(s.Flash.SecondsLeft), Strobe: min(max(s.Flash.Strobe, 0), 1)}
 	}
 	if s.Watch != nil {
 		e.Watch = &engine.Watch{IP: s.Watch.IP, Port: s.Watch.Port, Until: until(s.Watch.SecondsLeft)}
 	}
 }
 
-// applyTest is Lights -> Test and the aim pad. They work in local mode too: they're for setting up, not the show.
+// applyTest is Lights -> Test, the aim pad and the lamps. They work in local mode too: they're for setting up, not the show.
 func (l *Link) applyTest(s *State) {
 	e := l.eng
 	now := e.Clock()
@@ -204,9 +229,19 @@ func (l *Link) applyTest(s *State) {
 		e.Test = &engine.Test{Zone: t.Zone, Start: now, Until: now + t.SecondsLeft, Light: own(t.Light), Channel: own(t.Channel)}
 		l.testID = t.ID
 	}
+	for _, c := range s.Lamps {
+		if c.Zone == "" || c.ID == "" || l.lampID[c.Zone] == c.ID {
+			continue
+		}
+		if l.lampID == nil {
+			l.lampID, e.Lamps = map[string]string{}, map[string]engine.Lamp{}
+		}
+		l.lampID[c.Zone] = c.ID
+		e.Lamps[c.Zone] = engine.Lamp{On: c.On, Start: e.Mono()}
+	}
 	e.Aim = nil
 	if a := s.Aiming; a != nil && a.Zone != "" {
-		e.Aim = &engine.Aim{Zone: a.Zone, Light: a.Light, Pan: clamp(a.Pan, 0, 1), Tilt: clamp(a.Tilt, 0, 1), Until: now + a.SecondsLeft}
+		e.Aim = &engine.Aim{Zone: a.Zone, Light: a.Light, Pan: clamp(a.Pan, 0, 1), Tilt: clamp(a.Tilt, 0, 1), Until: now + a.SecondsLeft, Solo: a.Solo, Mark: a.Mark}
 	}
 }
 
@@ -260,7 +295,7 @@ func groupZone(g Group) config.Zone {
 	f := map[string]any{
 		"id": g.ID, "source": "booking", "name": "Lights", "area": g.Area, "ip": g.IP,
 		"net": g.Port >> 8 & 0x7F, "subnet": g.Port >> 4 & 0x0F, "universe": g.Port & 0x0F,
-		"start_channel": g.Start, "flip_x": g.Reverse, "channels": g.Channels, "spots": g.Spots,
+		"start_channel": g.Start, "flip_x": g.Reverse, "channels": g.Channels, "spots": g.Spots, "dead": g.Dead, "by_hand": g.ByHand,
 	}
 	if g.Name != "" {
 		f["name"] = cut(g.Name, 60)

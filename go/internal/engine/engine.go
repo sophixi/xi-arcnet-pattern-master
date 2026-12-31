@@ -30,6 +30,7 @@ const (
 	watchRate      = 10  // frames a second kept for the live channel view
 	maxWatchFrames = 20
 	parked         = "Parked"
+	pointGlide     = 0.15 // seconds a head takes most of the way to where a finger points it
 )
 
 // sweepLeg is the seconds a moving head takes from one spot to the next.
@@ -54,11 +55,13 @@ type Engine struct {
 	Flash            *Flash
 	Test             *Test
 	Aim              *Aim
+	Lamps            map[string]Lamp // zone id -> the last lamp command
 	Watch            *Watch
 	WatchFrames      [][]byte
 	Sent             int  // universes sent last frame
 	AsPython         bool // tests: round as the Python app does, hold dimmers at full, always draw the main picture
 
+	lit, used   map[string]bool // ByHand zones a person has started, and ones used at all since the program started
 	main        mainPicture
 	zones       map[string]*zoneState
 	universes   map[place]*universe
@@ -67,6 +70,7 @@ type Engine struct {
 	patternDt   float64
 	pace        float64 // how fast patterns run: 1, or a tapped tempo's share of 120 BPM
 	beatPos     *float64
+	ticks       int
 	pilotPos    *float64
 	sceneStart  float64
 	songs       songState
@@ -108,10 +112,11 @@ type Stop struct {
 	Seconds, Beats float64
 }
 
-// Flash is lights held at full white: zone id -> its lights, nil = all of them.
+// Flash is lights held at full white: zone id -> its lights, nil = all of them. Strobe above 0 also strobes those that can.
 type Flash struct {
-	Zones map[string][]int
-	Until float64
+	Zones  map[string][]int
+	Until  float64
+	Strobe float64
 }
 
 // Test lights a zone's lights one after another; Light one light, blinking; Channel only that channel of it.
@@ -127,6 +132,8 @@ type Aim struct {
 	Light     int
 	Pan, Tilt float64
 	Until     float64
+	Solo      bool // the zone's other lights are dark meanwhile
+	Mark      bool // marking a dead zone: lit inside one too
 }
 
 // Watch is the universe someone is looking at on XI Booking.
@@ -137,16 +144,19 @@ type Watch struct {
 }
 
 type zoneState struct {
-	sources  map[string]*source // by slot: "cur", "old", and "cur/0", "cur/1"... for single lights
-	drawings map[string]*keptDrawing
-	fade     *fade
-	started  float64 // beatClock when its look began, for timelines
-	relay    bool
-	sweep    float64
-	songFrom *light // what it showed when a song's show began or ended, while that fades
-	grid     *light
-	enc      []uint8
-	resize   img.Resizer
+	sources   map[string]*source // by slot: "cur", "old", and "cur/0", "cur/1"... for single lights
+	drawings  map[string]*keptDrawing
+	fade      *fade
+	started   float64 // beatClock when its look began, for timelines
+	relay     bool
+	heads     []headAt // where its moving heads may be, for the dead zones
+	headsTick int      // the frame that was worked out in
+	sweep     float64
+	pointed   [][2]float64 // where its heads point, for the way to a new place
+	songFrom  *light       // what it showed when a song's show began or ended, while that fades
+	grid      *light
+	enc       []uint8
+	resize    img.Resizer
 }
 
 type keptDrawing struct {
@@ -277,6 +287,7 @@ func (e *Engine) ZoneGrid(id string) *img.Image {
 func (e *Engine) Tick(dt float64) {
 	cfg := e.Cfg
 	step := dt
+	e.ticks++
 	if e.Paused {
 		step = 0
 	} else {
@@ -285,6 +296,7 @@ func (e *Engine) Tick(dt float64) {
 		e.beatClock += e.patternDt
 		e.runAutopilot(dt)
 	}
+	e.wake()
 	e.stepSong(dt)
 	e.drawMain(step)
 	if e.curve == nil || e.curveGamma != cfg.Gamma {
@@ -293,13 +305,13 @@ func (e *Engine) Tick(dt float64) {
 	for _, w := range e.wide {
 		w.used = false
 	}
-	e.drawZones(step)
+	e.drawZones(step, dt)
 	e.wide = slices.DeleteFunc(e.wide, func(w *wideSource) bool { return !w.used })
 	e.send()
 }
 
 // drawZones draws every zone. Zones that share a picture are drawn one after another, the rest at the same time.
-func (e *Engine) drawZones(dt float64) {
+func (e *Engine) drawZones(dt, real float64) {
 	shares := map[string]bool{} // areas with a venue-wide look somewhere
 	for i := range e.Cfg.Zones {
 		if z := &e.Cfg.Zones[i]; z.Enabled && z.Map != nil && e.anyLook(z, isWide) {
@@ -329,7 +341,7 @@ func (e *Engine) drawZones(dt float64) {
 		jobs = append(jobs, []*config.Zone{z})
 	}
 	run := func(job []*config.Zone) {
-		f := &frame{Engine: e, dt: dt, pictures: map[shareKey]*picture{}}
+		f := &frame{Engine: e, dt: dt, real: real, pictures: map[shareKey]*picture{}}
 		for _, z := range job {
 			f.zone(z)
 		}
@@ -403,7 +415,7 @@ func (e *Engine) send() {
 	var order []*universe
 	for i := range e.Cfg.Zones {
 		z := &e.Cfg.Zones[i]
-		if !z.Enabled || z.Problem() != "" || e.Away[z.IP] {
+		if !z.Enabled || z.Problem() != "" || e.Away[z.IP] || e.silent(z) {
 			continue
 		}
 		st := e.state(z.ID)
@@ -463,30 +475,38 @@ func (e *Engine) send() {
 	})
 }
 
-// sendDark is a true blackout: all 512 channels at 0 on every universe any zone uses, on or off.
+// sendDark is a true blackout: all 512 channels at 0 on every universe any zone uses, on or off. Only a lamp command goes through.
 func (e *Engine) sendDark() {
-	sent := map[place]bool{}
+	sent := map[place][]byte{}
 	dark := make([]byte, 512)
+	var order []place
 	for i := range e.Cfg.Zones {
 		z := &e.Cfg.Zones[i]
-		if z.Problem() != "" || e.Away[z.IP] {
+		if z.Problem() != "" || e.Away[z.IP] || e.silent(z) {
 			continue
 		}
 		for _, port := range Universes(z) {
-			if p := (place{z.IP, port}); !sent[p] {
-				sent[p] = true
-				e.Net.Send(p.ip, p.port, dark)
+			if p := (place{z.IP, port}); sent[p] == nil {
+				sent[p] = dark
+				order = append(order, p)
 			}
 		}
+		if enc := make([]uint8, len(z.Channels)*z.Lights()); z.Enabled && e.lamps(z, enc) { // a lamp can be turned off in the dark
+			patch(z, enc, 1, z.Lights(), func(port, start int, data []uint8) {
+				p := place{z.IP, port}
+				if u := sent[p]; &u[0] == &dark[0] {
+					sent[p] = make([]byte, 512)
+				}
+				copy(sent[p][start:], data)
+			})
+		}
+	}
+	for _, p := range order {
+		e.Net.Send(p.ip, p.port, sent[p])
 	}
 	e.Net.End()
 	e.Sent = len(sent)
-	e.keepWatch(func(p place) []byte {
-		if sent[p] {
-			return dark
-		}
-		return nil
-	})
+	e.keepWatch(func(p place) []byte { return sent[p] })
 }
 
 func (e *Engine) universe(p place) *universe {
@@ -705,6 +725,8 @@ func (e *Engine) Forget(id string) {
 		st.drop("old")
 		delete(e.zones, id)
 	}
+	delete(e.lit, id)
+	delete(e.used, id)
 }
 
 // Scene finds a scene, nil when there is none.
@@ -851,6 +873,7 @@ func (e *Engine) runPlaylist(dt float64) {
 	if s.Seconds > 0 {
 		a.Seconds = max(0, over) // a list of times stays on time
 	}
+	e.ByItself(a.Keep)
 	e.ApplyScene(a.Scenes[a.Index], nil, a.Keep, a.Beat)
 }
 
@@ -886,6 +909,7 @@ func (e *Engine) runAutopilot(dt float64) {
 	a.Beats = had
 	if index != a.Index {
 		a.Index = index
+		e.ByItself(a.Keep)
 		e.ApplyScene(a.Scenes[index], nil, a.Keep, a.Beat)
 	}
 }

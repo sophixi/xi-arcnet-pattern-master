@@ -190,6 +190,7 @@ type picture struct {
 type frame struct {
 	*Engine
 	dt        float64
+	real      float64 // the same, also while paused
 	pictures  map[shareKey]*picture
 	songClock *float64 // while drawing a song's show: the clock its looks run on, instead of the time that has passed
 }
@@ -209,9 +210,16 @@ func (f *frame) zone(z *config.Zone) {
 		grid = lightOf(t)
 	} else if aiming { // beams on, so people can see where they point
 		grid = newLight(z.Cols, z.Rows)
-		fill(grid.Pix, 255)
+		if a := f.Aim; a.Solo && a.Light >= 0 && a.Light < z.Lights() {
+			secs := z.Sections()
+			fill(grid.Pix[a.Light*secs*3:(a.Light+1)*secs*3], 255)
+		} else {
+			fill(grid.Pix, 255)
+		}
 	} else {
-		grid = f.output(z, st)
+		if grid = f.output(z, st); f.waits(z) {
+			clear(grid.Pix)
+		}
 		f.flash(z, grid)
 	}
 	if f.Blackout {
@@ -226,6 +234,13 @@ func (f *frame) zone(z *config.Zone) {
 		return
 	}
 	look := f.stepNow(&z.Look, st.started)
+	aims := func() [][2]float64 { return f.aims(z, st, look) }
+	if f.waits(z) {
+		look = &config.Look{Mode: "off", Switch: "keep", Aim: look.Aim}
+		if !aiming && len(st.pointed) == z.Lights() {
+			aims = func() [][2]float64 { return st.pointed } // dark, and the heads stay where they are
+		}
+	}
 	if look.Switch != "keep" {
 		st.relay = look.Switch == "on"
 	}
@@ -233,11 +248,15 @@ func (f *frame) zone(z *config.Zone) {
 	if look.Mode == "off" {
 		haze = 0
 	}
-	st.enc = encodeJobs(grid, z.Channels, z.Sections(), f.curve, !f.AsPython, f.aims(z, st, look), haze, st.relay)
+	st.enc = encodeJobs(grid, z.Channels, z.Sections(), f.curve, !f.AsPython, aims(), f.beams(z, look), haze, st.relay)
 	if t := f.Test; f.testing(z) && atLeast0(t.Light, z.Lights()) && atLeast0(t.Channel, len(z.Channels)) {
-		clear(st.enc) // every channel of the group at 0 except the one being checked
-		st.enc[*t.Light*len(z.Channels)+*t.Channel] = 255
+		clear(st.enc)                           // every channel of the group at 0 except the one being checked
+		if z.Channels[*t.Channel].Lamp == nil { // full would reset the light
+			st.enc[*t.Light*len(z.Channels)+*t.Channel] = 255
+		}
 	}
+	f.keepDark(z, st)
+	f.lamps(z, st.enc)
 }
 
 func fill[T uint8 | float32](p []T, v T) {
@@ -319,7 +338,8 @@ func (f *frame) aims(z *config.Zone, st *zoneState, look *config.Look) [][2]floa
 	if aim != nil && (aim.Zone != z.ID || f.Clock() >= aim.Until) {
 		aim = nil
 	}
-	if len(z.Spots) == 0 && aim == nil {
+	if len(z.Spots) == 0 && aim == nil && look.Pos == nil {
+		st.pointed = nil
 		return nil
 	}
 	spot := func(name string, i int) [2]float64 {
@@ -350,11 +370,72 @@ func (f *frame) aims(z *config.Zone, st *zoneState, look *config.Look) [][2]floa
 		k = (1 - math.Cos(math.Pi*math.Mod(t, leg)/leg)) / 2 // ease in and out
 	}
 	out := make([][2]float64, n)
+	glide := look.MoveTime / 3 // most of the way in that time
+	if look.Sweep == 1 || look.Sweep == 2 {
+		glide = 0 // a sweep has its own pace
+	}
 	for i := range out {
 		a, b := spot(from, i), spot(to, i)
+		if look.Sweep == config.SweepSplit && len(names) > 0 {
+			a = spot(names[i%len(names)], i)
+			b = a
+		}
 		out[i] = [2]float64{a[0] + (b[0]-a[0])*k, a[1] + (b[1]-a[1])*k}
+		if name, ok := look.SpotOf[i]; ok {
+			out[i] = spot(name, i)
+		}
+		slow := glide
+		if p, ok := look.Pos[i]; ok { // a finger's moves come a few times a second: go there smoothly
+			out[i], slow = p, max(glide, pointGlide)
+		}
+		if slow > 0 && len(st.pointed) == n {
+			was, by := st.pointed[i], min(1, f.dt/slow)
+			out[i] = [2]float64{was[0] + (out[i][0]-was[0])*by, was[1] + (out[i][1]-was[1])*by}
+		}
 		if aim != nil && (aim.Light < 0 || aim.Light == i) {
 			out[i] = [2]float64{aim.Pan, aim.Tilt}
+		}
+	}
+	st.pointed = append(st.pointed[:0], out...)
+	return out
+}
+
+// beams is the look each light's strobe, gobo, colour wheel and so on go by; nil = open and white, for a light that's
+// being tested, flashed or aimed. No list at all when none of the channels can do any of it.
+func (f *frame) beams(z *config.Zone, look *config.Look) []*config.Look {
+	if !slices.ContainsFunc(z.Channels, func(c config.Channel) bool { return c.Beam != nil }) {
+		return nil
+	}
+	out := make([]*config.Look, z.Lights())
+	if f.testing(z) || f.Aim != nil && f.Aim.Zone == z.ID && f.Clock() < f.Aim.Until {
+		return out
+	}
+	for i := range out {
+		out[i] = look
+	}
+	flashed, on, flash := []int(nil), false, (*config.Look)(nil)
+	if f.Flash != nil && f.Mono() < f.Flash.Until {
+		flashed, on = f.Flash.Zones[z.ID]
+		if f.Flash.Strobe > 0 {
+			flash = &config.Look{Mode: "off", Beam: map[string]float64{"strobe": f.Flash.Strobe}} // the wheel stays open
+		}
+	}
+	if len(out) == 1 { // its picks and flashes count sections
+		if on {
+			out[0] = flash
+		}
+		return out
+	}
+	for i := range look.Picks {
+		for _, l := range look.Picks[i].Lights {
+			if l < len(out) {
+				out[l] = &look.Picks[i].Look
+			}
+		}
+	}
+	for i := range out {
+		if on && (flashed == nil || slices.Contains(flashed, i)) {
+			out[i] = flash
 		}
 	}
 	return out

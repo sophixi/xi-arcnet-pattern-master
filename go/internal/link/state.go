@@ -55,6 +55,7 @@ type State struct {
 	Aiming *AimIn   `json:"aiming,omitempty"`
 	Flash  *FlashIn `json:"flash,omitempty"`
 	Watch  *WatchIn `json:"watch,omitempty"`
+	Lamps  []LampIn `json:"lamps,omitempty"`
 
 	scenes []config.Scene // Scenes, checked
 	beatAt float64        // when Tempo's beat fell, on the tracker's clock. A saved state doesn't know: any place will do
@@ -113,7 +114,10 @@ type (
 		Reverse  bool   `json:"reverse"`
 		Channels any    `json:"channels"`
 		Spots    any    `json:"spots"`
+		Dead     any    `json:"dead"` // no dead zones in the room: null
 		Map      any    `json:"map"`
+		ByHand   bool   `json:"byHand,omitempty"`  // only a person makes these come on
+		Pressed  string `json:"pressed,omitempty"` // for a minute after one did: which time that was
 	}
 	// Setup is what was changed on Boxes & zones, and saved boxes to look after.
 	Setup struct {
@@ -157,11 +161,20 @@ type (
 		Light       int     `json:"light"`
 		Pan         float64 `json:"pan"`
 		Tilt        float64 `json:"tilt"`
+		Solo        bool    `json:"solo"` // only the light being aimed is lit
+		Mark        bool    `json:"mark"` // marking a dead zone
 		SecondsLeft float64 `json:"secondsLeft"`
 	}
 	FlashIn struct {
 		Zones       map[string][]int `json:"zones"` // null = the whole zone
 		SecondsLeft float64          `json:"secondsLeft"`
+		Strobe      float64          `json:"strobe"`
+	}
+	// LampIn is Lamp on or Lamp off for one zone, sent for a minute and done once.
+	LampIn struct {
+		Zone string `json:"zone"`
+		ID   string `json:"id"`
+		On   bool   `json:"on"`
 	}
 	WatchIn struct {
 		IP          string  `json:"ip"`

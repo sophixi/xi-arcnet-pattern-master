@@ -59,6 +59,22 @@ Beat sync, patterns, timelines and Autopilot follow a performer's Ableton Live t
 - **The PC's firewall lets it in only after the installer has run again** (`openFirewall`; updates can't change that). The laptop must be on a network the PC is on, not the guest Wi-Fi.
 - Checked against Ableton's own library (Python package LinkPython-extern) on one machine: within 0.2 ms, through tempo changes, start and stop. Not tried with Live itself or over Wi-Fi yet.
 
+## Moving heads and beams
+
+For XI Booking's Remote and Room spots (Dec 30). The PC says `remote` in `knows` when it has this. A look without these fields plays exactly as before.
+
+- **A look** may carry `beam` (`strobe`, `zoom`, `focus`, `iris`, `spin` 0 to 1; `gobo`, `prism`, `prism2`, `frost` which one, from 0), `pos` (light number to pan and tilt, pointed by hand) and `spotOf` (light number to a saved spot's name, so aiming the spot again moves it). Single lights (`picks`) have a `beam` of their own. `sweep` 3 gives each head one of the look's spots, in turn.
+- **A channel** may carry `beam`: a range (`kind`, `from`, `to`), a choice (`kind`, `slots`) or a colour wheel (`kind` "wheel", `slots`, `colors`). Its `job` stays `shutter` or `fixed`, so an older app keeps holding `value`. The wheel goes to the colour nearest the look's main one.
+- A head pointed by hand glides for about 0.15 s, since the phone sends a few places a second. `moveTime` (seconds, up to 10) is how long heads take to any new place; a sweep keeps its own pace. A light being tested, aimed or flashed is open and white: no strobe, no gobo.
+- **Flash** may carry `strobe` (0 to 1): the held lights strobe instead, where they can. **Aiming** may carry `solo`: only the light being aimed is lit in its zone, so you can see which one you're moving.
+- **Only by hand** (Sophi, Dec 30: movers may be in scenes, "just don't turn them on automatically"; `byhand` in `knows`; `internal/engine/byhand.go`): a group in the sync may carry `byHand`. Its lights stay dark until a person plays a scene or picks a look for them (`pressed`, a new id each time, sent for a minute; or a tap on the backup page). A schedule, Autopilot, a playlist or a restart turns them dark again, and a song's show leaves them out. Until a person first uses them after a start, nothing at all goes out for them, not even in a blackout, so the heads don't move either.
+- **Lamps** (Dec 30; `lamps` in `knows`; `internal/engine/lamp.go`): a channel may carry `lamp` {off, on}, the values that turn the light's lamp off and on (the SHEHDS mover's channel 15). The sync's `lamps` [{zone, id, on}] does each id once: the value is held 5 s, one light a second after another, through a blackout and in local mode too. Otherwise the channel stays at its own value, and Find and check never drives it.
+- **Dead zones** (Dec 30; `deadzones` in `knows`; `internal/engine/dead.go`): a group may carry `dead`, for each light a list of zones, each the pan and tilt of its corners, marked on the floor. A head's light goes off whenever its beam may be in one: aimed there, passing through, or by the other pan and tilt that reach the same place. It's worked out from the channel values about to be sent, so scenes, the Remote, Flash, Test, songs and the backup page all go through it.
+  - Heads don't say where they are. From the moment one is sent somewhere it counts as anywhere between the old and the new place, going at a slow pace (5 s for a whole turn, about 33 s when the light has a move speed channel held above 0), so the light can come back a moment after the head has arrived. After a start, a console or a gap it counts as anywhere at all.
+  - A head that isn't marked for every zone stays dark, except while it's aimed or tested. Aiming with `mark` is lit everywhere: that's someone marking a zone. `pan` and `tilt` channels may carry `degrees`; without it 540 and 270.
+  - 4° around a zone counts too, and so does the air above it up to head height. It covers this app only: not a console, not a head that was re-hung, not lights that can't move.
+- Channels that turn a lamp off or reset a light never get a `beam`: XI Booking holds them.
+
 ## Where things are
 
 | Folder | What |

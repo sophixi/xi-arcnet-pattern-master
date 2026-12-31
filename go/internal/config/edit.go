@@ -30,7 +30,7 @@ func (z *Zone) WithSetup(change map[string]any) (Zone, error) {
 	}
 	f["id"] = z.ID
 	out, err := ParseZone(f)
-	out.Look, out.Channels, out.Map, out.Spots, out.Source = z.Look, z.Channels, z.Map, z.Spots, z.Source
+	out.Look, out.Channels, out.Map, out.Spots, out.Dead, out.Source = z.Look, z.Channels, z.Map, z.Spots, z.Dead, z.Source
 	return out, err
 }
 
@@ -69,7 +69,7 @@ func (c *Config) ChangeSettings(change map[string]any) error {
 
 // Plain is the look for every light, all the time: no timeline and no single lights.
 func (l Look) Plain() Look {
-	l.Picks, l.LightLevels, l.Steps, l.Cycle = nil, nil, nil, 0
+	l.Picks, l.LightLevels, l.Pos, l.SpotOf, l.Steps, l.Cycle, l.MoveTime = nil, nil, nil, nil, nil, 0, 0
 	return l
 }
 
@@ -88,6 +88,9 @@ func (l *Look) Flashes() bool {
 			}
 		}
 		return false
+	}
+	if l.Beam["strobe"] > 0 && l.Mode != "off" && l.Level > 0 {
+		return true
 	}
 	if l.Mode != "pattern" || l.Level == 0 {
 		return false

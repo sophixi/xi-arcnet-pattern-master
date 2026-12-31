@@ -44,16 +44,20 @@ type Look struct {
 	Pixels     string   `json:"pixels"` // draw: rows of digits 0-9 joined by "/"
 	Text       string   `json:"text"`   // the words the drawing was made from
 	Aim        string   `json:"aim"`    // moving heads: a spot, or 2-4 joined by "|"
-	Sweep      int      `json:"sweep"`  // 0 stay on the first spot, 1 slow, 2 very slow
+	Sweep      int      `json:"sweep"`  // 0 stay on the first spot, 1 slow, 2 very slow, 3 each head its own spot
 	Haze       int      `json:"haze"`   // 0-3
 	Switch     string   `json:"switch"` // relays: on, off or keep
 
 	// Left out when unused.
-	Wide        bool            `json:"wide,omitempty"`        // a pattern drawn across the whole venue
-	Picks       []Pick          `json:"picks,omitempty"`       // single lights showing something else
-	LightLevels map[int]float64 `json:"lightLevels,omitempty"` // single lights' own brightness
-	Steps       []Step          `json:"steps,omitempty"`       // a timeline; the look itself is then its first step
-	Cycle       int             `json:"cycle,omitempty"`       // the whole scene's length in loops
+	Wide        bool               `json:"wide,omitempty"`        // a pattern drawn across the whole venue
+	Beam        map[string]float64 `json:"beam,omitempty"`        // strobe, gobo, focus...: see beam.go
+	Pos         map[int][2]float64 `json:"pos,omitempty"`         // heads pointed by hand: pan and tilt, 0-1
+	SpotOf      map[int]string     `json:"spotOf,omitempty"`      // heads on a spot of their own
+	MoveTime    float64            `json:"moveTime,omitempty"`    // seconds heads take to a new place; 0 = at once
+	Picks       []Pick             `json:"picks,omitempty"`       // single lights showing something else
+	LightLevels map[int]float64    `json:"lightLevels,omitempty"` // single lights' own brightness
+	Steps       []Step             `json:"steps,omitempty"`       // a timeline; the look itself is then its first step
+	Cycle       int                `json:"cycle,omitempty"`       // the whole scene's length in loops
 }
 
 // Pick is some lights of a zone and what they show.
@@ -111,6 +115,7 @@ func pickedLook(f fields) Look {
 			out.Picks = append(out.Picks, Pick{lights, plainLook(asFields(pick["look"]))})
 		}
 	}
+	readAims(&out, f)
 	for k, v := range asFields(f["lightLevels"]) {
 		i, err := strconv.Atoi(strings.TrimSpace(k))
 		level, ok := number(v)
@@ -204,9 +209,13 @@ func plainLook(f fields) Look {
 	haze, ok2 := number(or("haze", 0.0))
 	if ok1 && ok2 {
 		out.Sweep, out.Haze = whole(sweep, 0, 2), whole(haze, 0, 3)
+		if sweep == SweepSplit { // the Python app holds anything above 2 at 2
+			out.Sweep = SweepSplit
+		}
 	}
 	wide, _ := f["wide"].(bool)
 	out.Wide = wide && out.Mode == "pattern"
+	out.Beam = readBeam(f["beam"])
 	return out
 }
 
