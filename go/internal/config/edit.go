@@ -37,7 +37,7 @@ func (z *Zone) WithSetup(change map[string]any) (Zone, error) {
 // Settings is the program's own settings that Boxes & zones shows and changes.
 func (c *Config) Settings() map[string]any {
 	return map[string]any{
-		"bind_ip": c.BindIP, "fps": c.FPS, "brightness": c.Brightness, "contrast": c.Contrast, "grayscale": c.Grayscale,
+		"bind_ip": c.BindIP, "fps": c.FPS, "art_sync": c.ArtSync, "brightness": c.Brightness, "contrast": c.Contrast, "grayscale": c.Grayscale,
 		"hue": c.Hue, "tint": c.Tint, "gamma": c.Gamma, "pattern_speed": c.PatternSpeed, "pattern_scale": c.PatternScale,
 		"pan_speed": c.PanSpeed, "pan_dir": c.PanDir, "fit": c.Fit, "canvas_w": c.CanvasW, "canvas_h": c.CanvasH,
 		"beat_motion": c.BeatMotion, "beat_nudge_ms": c.BeatNudgeMS, "start_with_windows": c.StartWithWindows,
@@ -58,6 +58,7 @@ func (c *Config) ChangeSettings(change map[string]any) error {
 	if err != nil {
 		return err
 	}
+	c.ArtSync = n.ArtSync
 	c.BindIP, c.FPS, c.Brightness, c.Contrast, c.Grayscale = n.BindIP, n.FPS, n.Brightness, n.Contrast, n.Grayscale
 	c.Hue, c.Tint, c.Gamma, c.PatternSpeed, c.PatternScale = n.Hue, n.Tint, n.Gamma, n.PatternSpeed, n.PatternScale
 	c.PanSpeed, c.PanDir, c.Fit, c.CanvasW, c.CanvasH = n.PanSpeed, n.PanDir, n.Fit, n.CanvasW, n.CanvasH

@@ -74,7 +74,7 @@ func (e *Engine) Playlist() []string {
 // drawMain moves the main picture on, and draws it when a zone shows it.
 func (e *Engine) drawMain(dt float64) {
 	m, cfg := &e.main, e.Cfg
-	wanted, inBeat := e.everyFrame, false
+	wanted, inBeat := e.AsPython, false
 	for i := range cfg.Zones {
 		z := &cfg.Zones[i]
 		if z.Enabled {
@@ -200,15 +200,17 @@ func (f *frame) zone(z *config.Zone) {
 	defer func() { // whatever goes wrong in one zone, the others keep playing
 		if err := recover(); err != nil {
 			f.report("%s: %v", z.Name, err)
-			st.grid, st.enc = img.New(z.Cols, z.Rows, 3), nil
+			st.grid, st.enc = newLight(z.Cols, z.Rows), nil
 		}
 	}()
 	aiming := f.Aim != nil && f.Aim.Zone == z.ID && f.Clock() < f.Aim.Until
-	grid := f.testGrid(z)
-	if grid == nil && aiming { // beams on, so people can see where they point
-		grid = img.New(z.Cols, z.Rows, 3)
+	var grid *light
+	if t := f.testGrid(z); t != nil {
+		grid = lightOf(t)
+	} else if aiming { // beams on, so people can see where they point
+		grid = newLight(z.Cols, z.Rows)
 		fill(grid.Pix, 255)
-	} else if grid == nil {
+	} else {
 		grid = f.output(z, st)
 		f.flash(z, grid)
 	}
@@ -220,7 +222,7 @@ func (f *frame) zone(z *config.Zone) {
 		return
 	}
 	if len(z.Channels) == 0 {
-		st.enc = encodePixels(grid, z.Layout, &f.gamma.v)
+		st.enc = encodePixels(grid, z.Layout, f.curve, !f.AsPython)
 		return
 	}
 	look := f.stepNow(&z.Look, st.started)
@@ -231,14 +233,14 @@ func (f *frame) zone(z *config.Zone) {
 	if look.Mode == "off" {
 		haze = 0
 	}
-	st.enc = encodeJobs(grid, z.Channels, z.Sections(), &f.gamma.v, f.aims(z, st, look), haze, st.relay)
+	st.enc = encodeJobs(grid, z.Channels, z.Sections(), f.curve, !f.AsPython, f.aims(z, st, look), haze, st.relay)
 	if t := f.Test; f.testing(z) && atLeast0(t.Light, z.Lights()) && atLeast0(t.Channel, len(z.Channels)) {
 		clear(st.enc) // every channel of the group at 0 except the one being checked
 		st.enc[*t.Light*len(z.Channels)+*t.Channel] = 255
 	}
 }
 
-func fill(p []uint8, v uint8) {
+func fill[T uint8 | float32](p []T, v T) {
 	for i := range p {
 		p[i] = v
 	}
@@ -286,7 +288,7 @@ func (f *frame) testGrid(z *config.Zone) *img.Image {
 }
 
 // flash holds lights at full white (times the master) until let go or time runs out.
-func (f *frame) flash(z *config.Zone, g *img.Image) {
+func (f *frame) flash(z *config.Zone, g *light) {
 	if f.Flash == nil || f.Mono() >= f.Flash.Until {
 		return
 	}
@@ -294,7 +296,10 @@ func (f *frame) flash(z *config.Zone, g *img.Image) {
 	if !ok {
 		return
 	}
-	full := uint8(255 * f.Cfg.MasterLevel)
+	full := float32(255 * f.Cfg.MasterLevel)
+	if f.AsPython {
+		full = float32(uint8(full))
+	}
 	n, per := z.Units()
 	if lights == nil || n == 0 {
 		fill(g.Pix, full)
@@ -356,7 +361,7 @@ func (f *frame) aims(z *config.Zone, st *zoneState, look *config.Look) [][2]floa
 }
 
 // output is the zone's look with any fade, its trim, the dimmers and Beat sync.
-func (f *frame) output(z *config.Zone, st *zoneState) *img.Image {
+func (f *frame) output(z *config.Zone, st *zoneState) *light {
 	fd, look := st.fade, &z.Look
 	k := 1.0
 	if fd != nil {
@@ -375,10 +380,8 @@ func (f *frame) output(z *config.Zone, st *zoneState) *img.Image {
 			st.drop("old")
 		} else {
 			prev := f.layered(z, st, &fd.from, "old", fd.start)
-			for i, v := range prev.Pix {
-				a := float32(v)
-				grid.Pix[i] = uint8(a + (float32(grid.Pix[i])-a)*float32(k) + 0.5)
-			}
+			mix(grid, prev, k)
+			f.whole(grid, 0.5)
 		}
 	}
 	level := z.Brightness * f.Cfg.MasterLevel
@@ -391,18 +394,19 @@ func (f *frame) output(z *config.Zone, st *zoneState) *img.Image {
 		pulse = f.Beat.Level(phase, ok)
 	}
 	dim(grid, level*pulse)
+	f.whole(grid, 0)
 	return f.withSong(z, st, grid, level) // a song's show has pulses of its own
 }
 
 // layered is everything a look can hold: its timeline, then single lights and their own brightness.
-func (f *frame) layered(z *config.Zone, st *zoneState, look *config.Look, slot string, start float64) *img.Image {
+func (f *frame) layered(z *config.Zone, st *zoneState, look *config.Look, slot string, start float64) *light {
 	look = f.stepNow(look, start)
 	grid := f.plain(z, st, look, slot)
 	n, per := z.Units()
 	if n == 0 {
 		return grid
 	}
-	part := func(g *img.Image, l int) []uint8 { return g.Pix[l*per*3 : (l+1)*per*3] }
+	part := func(g *light, l int) []float32 { return g.Pix[l*per*3 : (l+1)*per*3] }
 	for i := range look.Picks {
 		p := &look.Picks[i]
 		own := f.plain(z, st, &p.Look, slot+"/"+strconv.Itoa(i))
@@ -414,13 +418,10 @@ func (f *frame) layered(z *config.Zone, st *zoneState, look *config.Look, slot s
 	}
 	for l, level := range look.LightLevels {
 		if l < n {
-			p := part(grid, l)
-			for i, v := range p {
-				p[i] = dimmed(v, level)
-			}
+			dimAll(part(grid, l), level)
 		}
 	}
-	return grid
+	return f.whole(grid, 0)
 }
 
 func rgbOf(hex string) (c [3]uint8) {
@@ -452,22 +453,22 @@ func (st *zoneState) source(slot, key string, start func() (*source, error)) (*s
 
 // plain is one look of one zone, before trims and dimmers. A zone with a layout draws the look on its area's grid, then
 // each pixel takes the colour where it hangs.
-func (f *frame) plain(z *config.Zone, st *zoneState, look *config.Look, slot string) *img.Image {
+func (f *frame) plain(z *config.Zone, st *zoneState, look *config.Look, slot string) *light {
 	colour := !z.WhiteOnly()
 	switch look.Mode {
 	case "off":
-		return img.New(z.Cols, z.Rows, 3)
+		return newLight(z.Cols, z.Rows)
 	case "solid":
 		c := [3]uint8{255, 255, 255}
 		if colour {
 			c = rgbOf(look.Color)
 		}
-		g := img.New(z.Cols, z.Rows, 3)
+		g := newLight(z.Cols, z.Rows)
 		for i := range g.Pix {
-			g.Pix[i] = c[i%3]
+			g.Pix[i] = float32(c[i%3])
 		}
 		dim(g, look.Level)
-		return g
+		return f.whole(g, 0)
 	case "pattern":
 		return f.pattern(z, st, look, slot)
 	}
@@ -504,8 +505,9 @@ func (f *frame) plain(z *config.Zone, st *zoneState, look *config.Look, slot str
 		}
 		g = out
 	}
-	dim(g, look.Level)
-	return g
+	out := lightOf(g)
+	dim(out, look.Level)
+	return f.whole(out, 0)
 }
 
 // follow is the zone's part of the main picture.
@@ -602,7 +604,7 @@ func (f *frame) media(z *config.Zone, st *zoneState, look *config.Look, slot str
 }
 
 // pattern is a pattern's brightness light by light, then the look's colours.
-func (f *frame) pattern(z *config.Zone, st *zoneState, look *config.Look, slot string) *img.Image {
+func (f *frame) pattern(z *config.Zone, st *zoneState, look *config.Look, slot string) *light {
 	kind := patterns.Find(look.Pattern)
 	key := drawingKey{kind: kind, turn: look.Turn, mirror: look.Mirror, m: z.Map, rows: z.Rows, cols: z.Cols}
 	venue := f.Venue[z.ID]
@@ -668,7 +670,7 @@ func (f *frame) pattern(z *config.Zone, st *zoneState, look *config.Look, slot s
 			f.pictures[share] = pic
 		}
 	}
-	g := img.New(z.Cols, z.Rows, 3)
+	g := newLight(z.Cols, z.Rows)
 	white := z.WhiteOnly()
 	var paint *patterns.Paint
 	if !white {
@@ -701,11 +703,12 @@ func (f *frame) pattern(z *config.Zone, st *zoneState, look *config.Look, slot s
 			c = paint.Light(v, d.x[i], d.y[i], d.unit[i], d.own[i])
 		}
 		for k := range 3 {
-			g.Pix[i*3+k] = uint8(min(max(c[k]+0.5, 0), 255))
+			g.Pix[i*3+k] = float32(min(max(c[k], 0), 255))
 		}
 	}
+	f.whole(g, 0.5)
 	dim(g, look.Level)
-	return g
+	return f.whole(g, 0)
 }
 
 // drawPattern is the pattern's cells, 0 to 1.

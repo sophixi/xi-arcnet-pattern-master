@@ -56,10 +56,10 @@ type Engine struct {
 	Aim              *Aim
 	Watch            *Watch
 	WatchFrames      [][]byte
-	Sent             int // universes sent last frame
+	Sent             int  // universes sent last frame
+	AsPython         bool // tests: round as the Python app does, hold dimmers at full, always draw the main picture
 
 	main        mainPicture
-	everyFrame  bool // tests: draw the main picture even when no zone shows it, as the Python app does
 	zones       map[string]*zoneState
 	universes   map[place]*universe
 	colourClock float64 // what colour changes count by, the same for every zone
@@ -74,7 +74,9 @@ type Engine struct {
 	wide        []*wideSource
 	badMedia    sync.Map // path -> when to try it again
 	problem     atomic.Pointer[string]
-	gamma, look table
+	look        table
+	curve       *curve
+	curveGamma  float64
 }
 
 type table struct {
@@ -141,8 +143,8 @@ type zoneState struct {
 	started  float64 // beatClock when its look began, for timelines
 	relay    bool
 	sweep    float64
-	songFrom *img.Image // what it showed when a song's show began or ended, while that fades
-	grid     *img.Image
+	songFrom *light // what it showed when a song's show began or ended, while that fades
+	grid     *light
 	enc      []uint8
 	resize   img.Resizer
 }
@@ -264,7 +266,12 @@ func (e *Engine) MediaDir() string {
 }
 
 // ZoneGrid is the zone's colours as last drawn, nil before that.
-func (e *Engine) ZoneGrid(id string) *img.Image { return e.state(id).grid }
+func (e *Engine) ZoneGrid(id string) *img.Image {
+	if g := e.state(id).grid; g != nil {
+		return g.image()
+	}
+	return nil
+}
 
 // Tick draws one frame, dt seconds after the last, and sends it.
 func (e *Engine) Tick(dt float64) {
@@ -280,8 +287,8 @@ func (e *Engine) Tick(dt float64) {
 	}
 	e.stepSong(dt)
 	e.drawMain(step)
-	if key := [2]float64{cfg.Gamma}; e.gamma.key != key {
-		e.gamma = table{key, gammaTable(cfg.Gamma)}
+	if e.curve == nil || e.curveGamma != cfg.Gamma {
+		e.curve, e.curveGamma = newCurve(cfg.Gamma), cfg.Gamma
 	}
 	for _, w := range e.wide {
 		w.used = false
