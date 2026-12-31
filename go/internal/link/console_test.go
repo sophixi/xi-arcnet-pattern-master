@@ -61,7 +61,7 @@ func TestConsoleGetsTheStage(t *testing.T) {
 		t.Fatal(string(raw), r.Page().Console)
 	}
 	if !r.dirty || r.nextStatus != 0 {
-		t.Fatal("XI Booking should hear at once")
+		t.Fatal("XI Venue Management should hear at once")
 	}
 	r.Tap(Tap{Kind: "takeBack"})
 	if out := tick(); len(out) != 3 || b.back != 1 {

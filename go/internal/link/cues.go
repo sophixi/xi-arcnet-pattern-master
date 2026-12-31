@@ -189,7 +189,7 @@ func (l *Link) change(what Tap) change {
 func (l *Link) report(r *report) {
 	l.reports = append(l.reports, r)
 	if len(l.reports) > maxReports {
-		log.Printf("%d changes made here are waiting for XI Booking: the oldest isn't told", maxReports)
+		log.Printf("%d changes made here are waiting for XI Venue Management: the oldest isn't told", maxReports)
 	}
 	l.reports = l.reports[max(0, len(l.reports)-maxReports):]
 	l.reportN++
@@ -238,7 +238,7 @@ func (l *Link) reported(err error) {
 		if !(answered && no.code >= 400 && no.code < 500) && r.tries < maxReportTries {
 			return // no internet, or XI Booking is having trouble: tried again
 		}
-		log.Printf("XI Booking didn't take a change made here (%s at %s): %v", r.change.What.Kind, r.change.At, err)
+		log.Printf("XI Venue Management didn't take a change made here (%s at %s): %v", r.change.What.Kind, r.change.At, err)
 	}
 	// recorded (or XI Booking knew of something newer, or can't take it): on to the next
 	l.reports = l.reports[1:]

@@ -323,7 +323,7 @@ func (l *Link) applySetup(s *Setup) {
 			continue
 		}
 		if err := l.edit(e); err != nil { // never tried again: it can't get better
-			log.Printf("a change from XI Booking was skipped: %v", err)
+			log.Printf("a change from XI Venue Management was skipped: %v", err)
 		}
 		cfg.SetupDone = append(cfg.SetupDone, id)
 		cfg.SetupDone = cfg.SetupDone[max(0, len(cfg.SetupDone)-setupKept):]

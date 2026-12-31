@@ -16,10 +16,10 @@ li{margin:4px 0}ul{margin:0;padding-left:20px}
 <section id="trouble" hidden><p class="bad" id="problem"></p></section>
 <section id="console" hidden><h2 id="who"></h2><p>Nothing is sent to the stage from here meanwhile. It comes back by itself when the console is unplugged.</p><button data-do="takeBack">The console is unplugged</button></section>
 <section id="handed" hidden><h2>The lights are handed over to a console</h2><p>Nothing is sent from here until you take them back.</p><button data-do="takeBack">Take the lights back</button></section>
-<section><h2>XI Booking</h2><p id="booking"></p><p class="code" id="code"></p><button data-do="pair" id="pair">Connect to XI Booking</button></section>
+<section><h2>XI Venue Management</h2><p id="booking"></p><p class="code" id="code"></p><button data-do="pair" id="pair">Connect to XI Venue Management</button></section>
 <section><h2>Light boxes</h2><ul id="boxes"></ul></section>
 <section><h2>Updates</h2><p id="update"></p></section>
-<p>Everything else is in XI Booking, under Lighting.</p>
+<p>Everything else is in XI Venue Management, under Lighting.</p>
 </main><script>
 var $=function(id){return document.getElementById(id)};
 function load(){fetch("/state").then(function(r){return r.json()}).then(function(s){

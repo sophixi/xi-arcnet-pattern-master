@@ -59,7 +59,7 @@ func installAsPerson(root, old string) error {
 		return errors.New("the old Pattern Master is open, but its settings weren't found. Put this file in its folder and open it from there. Nothing was changed")
 	}
 	if old == "" {
-		fmt.Println("The old Pattern Master wasn't found, so this starts without its settings. You'll connect it to XI Booking after.")
+		fmt.Println("The old Pattern Master wasn't found, so this starts without its settings. You'll connect it to XI Venue Management after.")
 	} else {
 		fmt.Println("Taking over the settings from", old)
 	}
@@ -197,7 +197,7 @@ func installAsAdmin(root, old string) (err error) {
 		return err
 	}
 	exe := filepath.Join(root, keeper.Name())
-	s, err := m.CreateService(serviceName, exe, mgr.Config{DisplayName: "XI Lighting", Description: "Plays the lights at the venue, worked from XI Booking.",
+	s, err := m.CreateService(serviceName, exe, mgr.Config{DisplayName: "XI Lighting", Description: "Plays the lights at the venue, worked from XI Venue Management.",
 		StartType: mgr.StartAutomatic, ServiceStartName: account}, "service", "-root", root)
 	if err != nil {
 		return fmt.Errorf("adding the service: %w", err)
