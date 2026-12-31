@@ -21,6 +21,7 @@ func TestMain(m *testing.M) {
 	f, _ := os.OpenFile(filepath.Join(root, "runs"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	fmt.Fprintf(f, "%s ", what)
 	f.Close()
+	os.WriteFile(filepath.Join(root, "stopped"), []byte(os.Getenv(Stopped)), 0o644)
 	go func() {
 		io.Copy(io.Discard, os.Stdin)
 		os.WriteFile(filepath.Join(root, "asked"), nil, 0o644)
@@ -88,6 +89,9 @@ func TestStartsAgain(t *testing.T) {
 	if n := len(strings.Fields(runs(root))); n < 5 {
 		t.Fatal("started only", n, "times")
 	}
+	if why, _ := os.ReadFile(filepath.Join(root, "stopped")); string(why) != "exit status 3" {
+		t.Fatalf("told it stopped because %q", why)
+	}
 	root = setUp(t, "hang")
 	run(root, 1500*time.Millisecond)
 	if n := len(strings.Fields(runs(root))); n < 2 {
@@ -143,5 +147,28 @@ func TestMissingVersion(t *testing.T) {
 	}
 	if Install(root, "../x", Program(root, "")) == nil {
 		t.Fatal("a version name may not lead out of the folder")
+	}
+}
+
+// A log that couldn't be opened again goes on as soon as it can.
+func TestLogComesBack(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sub", "lighting.log")
+	os.Mkdir(filepath.Dir(path), 0o755)
+	l, err := OpenLog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	l.size = maxLog
+	os.Rename(filepath.Dir(path), filepath.Dir(path)+".away")
+	if _, err := l.Write([]byte("lost")); err == nil {
+		t.Fatal("written nowhere")
+	}
+	os.Mkdir(filepath.Dir(path), 0o755)
+	if _, err := l.Write([]byte("back")); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != "back" {
+		t.Fatalf("%q", b)
 	}
 }

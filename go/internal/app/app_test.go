@@ -161,3 +161,29 @@ func TestSelfTest(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// What XI Booking is told is wrong, and that it ends.
+func TestTrouble(t *testing.T) {
+	t.Setenv(keeper.Stopped, "it hung")
+	a := New(Options{Root: t.TempDir(), Version: "dev", Send: true})
+	if p := a.trouble(); !strings.Contains(p, "it hung") {
+		t.Fatalf("%q", p)
+	}
+	a.started = a.started.Add(-stoppedFor)
+	if p := a.trouble(); p != "" {
+		t.Fatalf("%q", p)
+	}
+	for i := range cutAfter {
+		if p := a.trouble(); p != "" {
+			t.Fatalf("after %d seconds: %q", i, p)
+		}
+		a.net.Errors["2.0.0.200"] = "no way there"
+		a.sent()
+	}
+	if p := a.trouble(); !strings.Contains(p, "2.0.0.200") {
+		t.Fatalf("%q", p)
+	}
+	if a.sent(); a.trouble() != "" {
+		t.Fatal("still trouble")
+	}
+}

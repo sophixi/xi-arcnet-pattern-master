@@ -15,12 +15,14 @@ package link
 import (
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"slices"
 	"sync/atomic"
 	"time"
 
 	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/boxes"
+	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/changes"
 	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/engine"
 )
 
@@ -138,6 +140,9 @@ type Link struct {
 	UpdateMessage string
 	UpdateAt      time.Time
 	Problem       string
+
+	said   changes.Log
+	unable string // why the last request to XI Booking failed, "" = it didn't
 }
 
 // New comes back where it was when the program stopped.
@@ -307,6 +312,7 @@ func (l *Link) pairAnswer(a pairAnswer, err error) {
 		l.reports, l.nextSync, l.nextStatus = nil, 0, 0
 		l.forgetSongs()
 		l.Message = "Connected to XI Booking."
+		log.Print("connected to XI Booking")
 		l.changed()
 	case a.State == "expired":
 		l.CancelPairing()
@@ -392,7 +398,7 @@ func (l *Link) synced(s *State, err error) {
 		l.nextSync = t + retryAfter
 		return
 	}
-	l.lastOK = t
+	l.lastOK, l.unable = t, ""
 	l.Message = "Connected to XI Booking."
 	every := s.PollSeconds
 	if every == 0 {
@@ -423,10 +429,12 @@ func (s *State) version() int {
 func (l *Link) trouble(err error) {
 	if errors.Is(err, errUnknownKey) {
 		if l.Status == Paired {
+			log.Print("XI Booking no longer knows this PC")
 			l.disconnect("XI Booking no longer knows this PC. Connect it again.")
 		}
 		return
 	}
+	l.unable = err.Error()
 	l.Message = fmt.Sprintf("Can't reach XI Booking (%v). The lights keep their last look.", err)
 }
 
@@ -434,6 +442,34 @@ func (l *Link) trouble(err error) {
 func (l *Link) SetUpdate(message string) {
 	if message != l.UpdateMessage {
 		l.UpdateMessage, l.UpdateAt, l.dirty = message, l.now(), true
+		log.Print("updates: ", message)
+	}
+}
+
+// Watch puts what became different in the log. Call it every second or so.
+func (l *Link) Watch() {
+	if l.Status == Paired {
+		why := l.unable
+		if why != "" {
+			why = "can't be reached: " + why
+		}
+		l.said.Say("XI Booking", why)
+		l.said.Say("instant updates from XI Booking", l.Push.Problem())
+	}
+	off := ""
+	if l.clockError().Abs() >= 45*time.Second {
+		off = "wrong, so scheduled scenes go by XI Booking's time"
+	}
+	l.said.Say("this PC's clock", off)
+	l.said.Say("who has the stage", l.Console())
+	for _, ip := range l.boxIPs() {
+		health := l.boxes.Health(ip)
+		if health == "answering" {
+			health = ""
+		}
+		if health != "unknown" {
+			l.said.Say("light box "+ip, health)
+		}
 	}
 }
 

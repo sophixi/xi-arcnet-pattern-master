@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"math"
 	"slices"
@@ -88,6 +89,11 @@ func (l *Link) fireCues(t time.Time) {
 			continue
 		}
 		l.fired[c.ID] = true
+		if !l.playable(c.Playlist) && l.eng.Scene(c.SceneID) == nil { // whatever is on goes on
+			l.eng.Report("The scheduled scene %q isn't there any more, so it was skipped.", cut(c.Label, 80))
+			continue
+		}
+		log.Printf("scheduled scene %q starts, due %s", cut(c.Label, 80), c.at.Local().Format("3:04:05 PM"))
 		l.stopPilot()
 		played := Tap{Kind: "scene", SceneID: c.SceneID}
 		if l.playList(c.Playlist) {
@@ -116,6 +122,13 @@ func (l *Link) playScene(id string, fade *float64) bool {
 	}
 	l.changed()
 	return true
+}
+
+// playable: at least one block has a scene that's here.
+func (l *Link) playable(p *PlaylistIn) bool {
+	return p != nil && slices.ContainsFunc(p.Items, func(b BlockIn) bool {
+		return l.eng.Scene(b.Scene) != nil && (b.Seconds > 0 || b.Beats > 0)
+	})
 }
 
 // playList starts a scheduled playlist at its first block. false = there's none, or nothing on it can be played.
@@ -175,6 +188,9 @@ func (l *Link) change(what Tap) change {
 
 func (l *Link) report(r *report) {
 	l.reports = append(l.reports, r)
+	if len(l.reports) > maxReports {
+		log.Printf("%d changes made here are waiting for XI Booking: the oldest isn't told", maxReports)
+	}
 	l.reports = l.reports[max(0, len(l.reports)-maxReports):]
 	l.reportN++
 }
@@ -222,6 +238,7 @@ func (l *Link) reported(err error) {
 		if !(answered && no.code >= 400 && no.code < 500) && r.tries < maxReportTries {
 			return // no internet, or XI Booking is having trouble: tried again
 		}
+		log.Printf("XI Booking didn't take a change made here (%s at %s): %v", r.change.What.Kind, r.change.At, err)
 	}
 	// recorded (or XI Booking knew of something newer, or can't take it): on to the next
 	l.reports = l.reports[1:]

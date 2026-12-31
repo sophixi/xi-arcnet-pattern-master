@@ -36,9 +36,12 @@ func (l *Log) open() error {
 func (l *Log) Write(b []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.size+int64(len(b)) > maxLog {
+	if l.f != nil && l.size+int64(len(b)) > maxLog {
 		l.f.Close()
-		os.Rename(l.path, l.path+".old")
+		l.f = nil
+		os.Rename(l.path, l.path+".old") // refused while someone reads it on Windows: it goes on in the same file
+	}
+	if l.f == nil { // also when it couldn't be opened the last time
 		if err := l.open(); err != nil {
 			return 0, err
 		}
@@ -49,4 +52,11 @@ func (l *Log) Write(b []byte) (int, error) {
 }
 
 // Close ends it.
-func (l *Log) Close() error { return l.f.Close() }
+func (l *Log) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.f == nil {
+		return nil
+	}
+	return l.f.Close()
+}

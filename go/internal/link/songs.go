@@ -177,8 +177,10 @@ func (l *Link) fetchSongs(t float64) {
 					s.busy = false
 					if err != nil {
 						s.next = l.eng.Mono() + retryAfter
+						l.said.Say("song light shows", "can't be fetched: "+err.Error())
 						return
 					}
+					l.said.Say("song light shows", "")
 					done()
 				}
 			}

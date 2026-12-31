@@ -41,6 +41,7 @@ type Watcher struct {
 	outs   map[output]time.Time
 	merges map[output]time.Time
 	hears  func(reply, string) // Find boxes, while it runs
+	deaf   string              // why it can't listen
 
 	started  time.Time
 	own      []string // this PC's addresses
@@ -80,7 +81,13 @@ func (w *Watcher) Run(stop <-chan struct{}) {
 	defer tick.Stop()
 	for {
 		if w.conn == nil {
-			w.listen()
+			why := ""
+			if err := w.listen(); err != nil {
+				why = err.Error()
+			}
+			w.mu.Lock()
+			w.deaf = why
+			w.mu.Unlock()
 		}
 		w.poll()
 		select {
@@ -94,6 +101,13 @@ func (w *Watcher) Run(stop <-chan struct{}) {
 		case <-tick.C:
 		}
 	}
+}
+
+// Problem says why the boxes can't be heard, "" when they can.
+func (w *Watcher) Problem() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.deaf
 }
 
 // listen opens the Art-Net port, shared so another Art-Net program on this PC still works.

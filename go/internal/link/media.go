@@ -114,9 +114,11 @@ func (w *wanted) fetch(l *Link, t float64) {
 				w.busy = false
 				if err != nil {
 					w.retryAt[name] = l.eng.Mono() + mediaRetry
+					l.said.Say("picture "+name, "can't be fetched: "+err.Error())
 					return
 				}
 				delete(w.retryAt, name)
+				l.said.Say("picture "+name, "")
 				if w.files[name] == want {
 					delete(w.files, name)
 				}

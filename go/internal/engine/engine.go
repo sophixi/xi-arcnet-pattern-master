@@ -78,7 +78,7 @@ type Engine struct {
 	watchNext   float64
 	wide        []*wideSource
 	badMedia    sync.Map // path -> when to try it again
-	problem     atomic.Pointer[string]
+	problem     atomic.Pointer[problem]
 	look        table
 	curve       *curve
 	curveGamma  float64
@@ -251,15 +251,26 @@ func (e *Engine) PlayNamed(name string) error {
 	return fmt.Errorf("%s isn't here", name)
 }
 
-// Problem is the last thing that went wrong while drawing, "" when nothing has.
+// problem is something that went wrong. While it goes on it's reported again every few seconds at least.
+type problem struct {
+	text string
+	at   float64
+}
+
+const problemFor = 60.0 // long enough for XI Booking to hear about it, not so long that a fixed one lives on
+
+// Problem is what went wrong while drawing in the last minute, "" when nothing has.
 func (e *Engine) Problem() string {
-	if p := e.problem.Load(); p != nil {
-		return *p
+	if p := e.problem.Load(); p != nil && e.Mono()-p.at < problemFor {
+		return p.text
 	}
 	return ""
 }
 
-func (e *Engine) report(format string, a ...any) { e.problem.Store(new(fmt.Sprintf(format, a...))) }
+// Report is something XI Booking and the log should hear about.
+func (e *Engine) Report(format string, a ...any) {
+	e.problem.Store(&problem{fmt.Sprintf(format, a...), e.Mono()})
+}
 
 func (e *Engine) state(id string) *zoneState {
 	st := e.zones[id]

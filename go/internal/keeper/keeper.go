@@ -31,6 +31,9 @@ const (
 	// Beat is the line the program prints every second while the lights are being worked out.
 	Beat = "ok"
 
+	// Stopped is the environment variable that tells the program why the one before it stopped by itself.
+	Stopped = "XI_LIGHTING_STOPPED"
+
 	maxTrialFailures = 2
 	keptBad          = 20
 )
@@ -175,6 +178,7 @@ func IsBad(root, version string) bool { return slices.Contains(Read(root).Bad, v
 // Run keeps the program running until stop closes. args are what it's started with; its output goes to out.
 func Run(root string, args []string, out io.Writer, t Timing, stop <-chan struct{}) {
 	pause := t.Pause
+	stopped := ""
 	for {
 		v := Read(root)
 		program := Program(root, v.Current)
@@ -186,7 +190,7 @@ func Run(root string, args []string, out io.Writer, t Timing, stop <-chan struct
 			continue
 		}
 		started := time.Now()
-		why := runOnce(program, args, out, t, stop, func() { // it has run long enough
+		why := runOnce(program, args, stopped, out, t, stop, func() { // it has run long enough
 			if v := Read(root); v.Trial {
 				v.Trial, v.Failures, v.Note = false, 0, ""
 				if err := v.write(root); err != nil {
@@ -200,6 +204,7 @@ func Run(root string, args []string, out io.Writer, t Timing, stop <-chan struct
 			return
 		default:
 		}
+		stopped = why
 		if why == "" {
 			pause = t.Pause
 			continue
@@ -220,9 +225,10 @@ func Run(root string, args []string, out io.Writer, t Timing, stop <-chan struct
 }
 
 // runOnce runs the program till it ends: "" = it asked to be started again, or stop closed.
-func runOnce(program string, args []string, out io.Writer, t Timing, stop <-chan struct{}, proved func()) string {
+func runOnce(program string, args []string, stopped string, out io.Writer, t Timing, stop <-chan struct{}, proved func()) string {
 	cmd := exec.Command(program, args...)
 	cmd.Stderr = out
+	cmd.Env = append(os.Environ(), Stopped+"="+stopped)
 	hide(cmd)
 	in, err := cmd.StdinPipe() // closing it asks the program to finish
 	if err != nil {
