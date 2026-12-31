@@ -248,7 +248,7 @@ func (f *frame) zone(z *config.Zone) {
 	if look.Mode == "off" {
 		haze = 0
 	}
-	st.enc = encodeJobs(grid, z.Channels, z.Sections(), f.curve, !f.AsPython, aims(), f.beams(z, look), haze, st.relay)
+	st.enc = encodeJobs(grid, z.Channels, z.Sections(), f.curve, !f.AsPython, aims(), f.beams(z, st, look), haze, st.relay)
 	if t := f.Test; f.testing(z) && atLeast0(t.Light, z.Lights()) && atLeast0(t.Channel, len(z.Channels)) {
 		clear(st.enc)                           // every channel of the group at 0 except the one being checked
 		if z.Channels[*t.Channel].Lamp == nil { // full would reset the light
@@ -408,7 +408,7 @@ func (f *frame) aims(z *config.Zone, st *zoneState, look *config.Look) [][2]floa
 
 // beams is the look each light's strobe, gobo, colour wheel and so on go by; nil = open and white, for a light that's
 // being tested, flashed or aimed. No list at all when none of the channels can do any of it.
-func (f *frame) beams(z *config.Zone, look *config.Look) []*config.Look {
+func (f *frame) beams(z *config.Zone, st *zoneState, look *config.Look) []*config.Look {
 	if !slices.ContainsFunc(z.Channels, func(c config.Channel) bool { return c.Beam != nil }) {
 		return nil
 	}
@@ -432,11 +432,17 @@ func (f *frame) beams(z *config.Zone, look *config.Look) []*config.Look {
 		}
 		return out
 	}
+	slot := slices.Repeat([]string{"cur"}, len(out))
 	for i := range look.Picks {
 		for _, l := range look.Picks[i].Lights {
 			if l < len(out) {
-				out[l] = &look.Picks[i].Look
+				out[l], slot[l] = &look.Picks[i].Look, "cur/"+strconv.Itoa(i)
 			}
+		}
+	}
+	if slices.ContainsFunc(z.Channels, func(c config.Channel) bool { return c.Beam != nil && c.Beam.Kind == "wheel" }) {
+		for i := range out {
+			out[i] = f.ownColour(z, st.drawings[slot[i]], out[i], i*z.Sections())
 		}
 	}
 	for i := range out {
@@ -445,6 +451,27 @@ func (f *frame) beams(z *config.Zone, look *config.Look) []*config.Look {
 		}
 	}
 	return out
+}
+
+// ownColour is the look with the colour a pattern gives this light as its main one, for colour wheels: a gradient then
+// has each head on its own colour. Not when the colours go by brightness or change fast: a wheel can't keep up.
+func (f *frame) ownColour(z *config.Zone, d *keptDrawing, look *config.Look, pixel int) *config.Look {
+	if look.Mode != "pattern" || len(look.Colors) == 0 || look.ColorBy == "brightness" || look.ColorEvery > 0 && look.ColorEvery < 1 || d == nil || pixel >= len(d.d.x) {
+		return look
+	}
+	pal := []patterns.RGB{toRGB(look.Color)}
+	for _, c := range look.Colors {
+		pal = append(pal, toRGB(c))
+	}
+	clock := f.colourClock
+	if f.Beat.In(z.Area) || look.Wide && f.Beat.On { // as the pattern itself
+		clock = f.beatClock
+	}
+	c := patterns.NewPaint(pal, look.Amounts, patterns.RGB{}, look.ColorBy, look.ColorEvery, look.ColorBlend != "hard", 0, 1, clock).
+		Light(1, d.d.x[pixel], d.d.y[pixel], d.d.unit[pixel], d.d.own[pixel])
+	own := *look
+	own.Color = fmt.Sprintf("#%02x%02x%02x", int(min(max(c[0], 0), 255)), int(min(max(c[1], 0), 255)), int(min(max(c[2], 0), 255)))
+	return &own
 }
 
 // output is the zone's look with any fade, its trim, the dimmers and Beat sync.

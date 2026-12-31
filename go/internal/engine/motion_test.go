@@ -226,3 +226,16 @@ func TestBeamExtras(t *testing.T) {
 		}
 	}
 }
+
+func TestGradientOnAWheel(t *testing.T) {
+	_, _, show := movers(t) // white, red and blue on the wheel (channel 4)
+	look := map[string]any{"mode": "pattern", "pattern": "Gradient", "color": "#ff0000", "colors": []any{"#0000ff"}, "colorBy": "across", "low": 1.0, "high": 1.0}
+	l := show(look)
+	if l[0][4] != 12 || l[2][4] != 62 || l[0][3] != 255 || l[2][3] != 255 {
+		t.Error("the first red, the last blue, both at full:", l)
+	}
+	look["colorBy"] = "brightness"
+	if l = show(look); l[2][4] != 12 {
+		t.Error("by brightness they stay on the main colour:", l)
+	}
+}
