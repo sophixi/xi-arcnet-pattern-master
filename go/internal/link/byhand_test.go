@@ -65,6 +65,21 @@ func TestByHand(t *testing.T) {
 	say("2", nil)
 	lit("a new one", true)
 
+	// a playlist on the schedule, too
+	say("2", func(s *State) {
+		s.Cues = parsed(t, map[string]any{"cues": []any{map[string]any{"id": "c2", "at": r.wall().Add(20 * time.Second).UTC().Format(time.RFC3339), "sceneId": "s1",
+			"playlist": map[string]any{"id": "p", "run": "r", "from": "b", "repeat": true, "items": []any{map[string]any{"id": "b", "scene": "s1", "seconds": 60}}}}}}).Cues
+	})
+	lit("still on", true)
+	r.step(30)
+	r.fireCues(r.wall())
+	if r.state.Playlist == nil {
+		t.Fatal("the playlist didn't start")
+	}
+	lit("a playlist on the schedule", false)
+	r.Tap(Tap{Kind: "scene", SceneID: "s1"})
+	lit("a tap", true)
+
 	// the program starts again, on the saved settings
 	b, _ := json.Marshal(r.eng.Cfg)
 	var saved map[string]any

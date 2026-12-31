@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"slices"
 
+	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/beat"
 	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/boxes"
 	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/config"
 	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/engine"
@@ -64,13 +65,8 @@ func (l *Link) apply(first bool) {
 			pilot.BPM = 120
 		}
 	}
-	if p := s.Playlist; p != nil {
-		pilot.Run, pilot.From, pilot.Once, pilot.Stops = p.Run, p.From, !p.Repeat, []engine.Stop{}
-		pilot.Scenes = nil
-		for _, b := range p.Items {
-			pilot.Scenes = append(pilot.Scenes, b.Scene)
-			pilot.Stops = append(pilot.Stops, engine.Stop{ID: b.ID, Seconds: b.Seconds, Beats: b.Beats})
-		}
+	if s.Playlist != nil {
+		pilot = s.Playlist.pilot(keep, sync)
 	}
 	was := l.run()
 	e.SetAutopilot(pilot)
@@ -160,6 +156,16 @@ func lookOf(v any) config.Look {
 		return look
 	}
 	return config.ParseLook(v)
+}
+
+// pilot is a playlist the way the engine runs it.
+func (p *PlaylistIn) pilot(keep map[string]bool, sync *beat.Settings) engine.Autopilot {
+	a := engine.Autopilot{Keep: keep, Beat: sync, Run: p.Run, From: p.From, Once: !p.Repeat, Stops: []engine.Stop{}}
+	for _, b := range p.Items {
+		a.Scenes = append(a.Scenes, b.Scene)
+		a.Stops = append(a.Stops, engine.Stop{ID: b.ID, Seconds: b.Seconds, Beats: b.Beats})
+	}
+	return a
 }
 
 // run is the playlist's run, "" = none is on.

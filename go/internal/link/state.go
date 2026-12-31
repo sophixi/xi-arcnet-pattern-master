@@ -72,8 +72,11 @@ type (
 	Cue struct {
 		ID      string `json:"id"`
 		At      string `json:"at"`
-		SceneID string `json:"sceneId"`
+		SceneID string `json:"sceneId"` // a playlist's first scene
 		Label   string `json:"label"`
+		// Left out for a cue that plays one scene. Its run is the one XI Booking records for this cue, so the state that
+		// comes back after the report carries on instead of starting it over.
+		Playlist *PlaylistIn `json:"playlist"`
 	}
 	AutopilotIn struct {
 		BPM    float64  `json:"bpm"`
