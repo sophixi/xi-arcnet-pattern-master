@@ -241,10 +241,13 @@ func (f *frame) zone(z *config.Zone) {
 	}
 	st.enc = encodeJobs(grid, z.Channels, z.Sections(), f.curve, !f.AsPython, f.aims(z, st, look), f.beams(z, look), haze, st.relay)
 	if t := f.Test; f.testing(z) && atLeast0(t.Light, z.Lights()) && atLeast0(t.Channel, len(z.Channels)) {
-		clear(st.enc) // every channel of the group at 0 except the one being checked
-		st.enc[*t.Light*len(z.Channels)+*t.Channel] = 255
+		clear(st.enc)                           // every channel of the group at 0 except the one being checked
+		if z.Channels[*t.Channel].Lamp == nil { // full would reset the light
+			st.enc[*t.Light*len(z.Channels)+*t.Channel] = 255
+		}
 	}
 	f.keepDark(z, st)
+	f.lamps(z, st.enc)
 }
 
 func fill[T uint8 | float32](p []T, v T) {

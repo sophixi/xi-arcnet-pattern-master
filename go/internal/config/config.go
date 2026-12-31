@@ -34,6 +34,13 @@ type Channel struct {
 	Pixel   int     `json:"pixel"`
 	Degrees float64 `json:"degrees,omitempty"` // how far pan or tilt goes in all; 0 = not known
 	Beam    *Beam   `json:"beam,omitempty"`    // what a look can do with it, instead of only holding the value
+	Lamp    *Lamp   `json:"lamp,omitempty"`    // it turns the lamp off and on
+}
+
+// Lamp is the values of a channel that turn a light's lamp off and on. Held at its own value otherwise.
+type Lamp struct {
+	Off int `json:"off"`
+	On  int `json:"on"`
 }
 
 var jobs = []string{"red", "green", "blue", "white", "amber", "uv", "lime", "dimmer", "shutter", "pan", "panFine",
@@ -346,6 +353,13 @@ func parseChannels(v any) []Channel {
 		}
 		if v, ok := number(f["pixel"]); ok {
 			c.Pixel = int(clamp(v, 0, MaxSections))
+		}
+		if lamp := asFields(f["lamp"]); lamp != nil && c.Job == "fixed" {
+			off, ok1 := number(lamp["off"])
+			on, ok2 := number(lamp["on"])
+			if ok1 && ok2 {
+				c.Lamp = &Lamp{whole(off, 0, 255), whole(on, 0, 255)}
+			}
 		}
 		out = append(out, c)
 	}

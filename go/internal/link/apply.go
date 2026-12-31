@@ -182,7 +182,7 @@ func (l *Link) applyMoment(s *State) {
 	}
 }
 
-// applyTest is Lights -> Test and the aim pad. They work in local mode too: they're for setting up, not the show.
+// applyTest is Lights -> Test, the aim pad and the lamps. They work in local mode too: they're for setting up, not the show.
 func (l *Link) applyTest(s *State) {
 	e := l.eng
 	now := e.Clock()
@@ -197,6 +197,16 @@ func (l *Link) applyTest(s *State) {
 		}
 		e.Test = &engine.Test{Zone: t.Zone, Start: now, Until: now + t.SecondsLeft, Light: own(t.Light), Channel: own(t.Channel)}
 		l.testID = t.ID
+	}
+	for _, c := range s.Lamps {
+		if c.Zone == "" || c.ID == "" || l.lampID[c.Zone] == c.ID {
+			continue
+		}
+		if l.lampID == nil {
+			l.lampID, e.Lamps = map[string]string{}, map[string]engine.Lamp{}
+		}
+		l.lampID[c.Zone] = c.ID
+		e.Lamps[c.Zone] = engine.Lamp{On: c.On, Start: e.Mono()}
 	}
 	e.Aim = nil
 	if a := s.Aiming; a != nil && a.Zone != "" {

@@ -55,6 +55,7 @@ type State struct {
 	Aiming *AimIn   `json:"aiming,omitempty"`
 	Flash  *FlashIn `json:"flash,omitempty"`
 	Watch  *WatchIn `json:"watch,omitempty"`
+	Lamps  []LampIn `json:"lamps,omitempty"`
 
 	scenes []config.Scene // Scenes, checked
 	beatAt float64        // when Tempo's beat fell, on the tracker's clock. A saved state doesn't know: any place will do
@@ -163,6 +164,12 @@ type (
 		Zones       map[string][]int `json:"zones"` // null = the whole zone
 		SecondsLeft float64          `json:"secondsLeft"`
 		Strobe      float64          `json:"strobe"`
+	}
+	// LampIn is Lamp on or Lamp off for one zone, sent for a minute and done once.
+	LampIn struct {
+		Zone string `json:"zone"`
+		ID   string `json:"id"`
+		On   bool   `json:"on"`
 	}
 	WatchIn struct {
 		IP          string  `json:"ip"`

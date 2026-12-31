@@ -55,6 +55,7 @@ type Engine struct {
 	Flash            *Flash
 	Test             *Test
 	Aim              *Aim
+	Lamps            map[string]Lamp // zone id -> the last lamp command
 	Watch            *Watch
 	WatchFrames      [][]byte
 	Sent             int  // universes sent last frame
@@ -472,30 +473,38 @@ func (e *Engine) send() {
 	})
 }
 
-// sendDark is a true blackout: all 512 channels at 0 on every universe any zone uses, on or off.
+// sendDark is a true blackout: all 512 channels at 0 on every universe any zone uses, on or off. Only a lamp command goes through.
 func (e *Engine) sendDark() {
-	sent := map[place]bool{}
+	sent := map[place][]byte{}
 	dark := make([]byte, 512)
+	var order []place
 	for i := range e.Cfg.Zones {
 		z := &e.Cfg.Zones[i]
 		if z.Problem() != "" || e.Away[z.IP] {
 			continue
 		}
 		for _, port := range Universes(z) {
-			if p := (place{z.IP, port}); !sent[p] {
-				sent[p] = true
-				e.Net.Send(p.ip, p.port, dark)
+			if p := (place{z.IP, port}); sent[p] == nil {
+				sent[p] = dark
+				order = append(order, p)
 			}
 		}
+		if enc := make([]uint8, len(z.Channels)*z.Lights()); z.Enabled && e.lamps(z, enc) { // a lamp can be turned off in the dark
+			patch(z, enc, 1, z.Lights(), func(port, start int, data []uint8) {
+				p := place{z.IP, port}
+				if u := sent[p]; &u[0] == &dark[0] {
+					sent[p] = make([]byte, 512)
+				}
+				copy(sent[p][start:], data)
+			})
+		}
+	}
+	for _, p := range order {
+		e.Net.Send(p.ip, p.port, sent[p])
 	}
 	e.Net.End()
 	e.Sent = len(sent)
-	e.keepWatch(func(p place) []byte {
-		if sent[p] {
-			return dark
-		}
-		return nil
-	})
+	e.keepWatch(func(p place) []byte { return sent[p] })
 }
 
 func (e *Engine) universe(p place) *universe {
