@@ -113,6 +113,8 @@ type (
 		Spots    any    `json:"spots"`
 		Dead     any    `json:"dead"` // no dead zones in the room: null
 		Map      any    `json:"map"`
+		ByHand   bool   `json:"byHand,omitempty"`  // only a person makes these come on
+		Pressed  string `json:"pressed,omitempty"` // for a minute after one did: which time that was
 	}
 	// Setup is what was changed on Boxes & zones, and saved boxes to look after.
 	Setup struct {

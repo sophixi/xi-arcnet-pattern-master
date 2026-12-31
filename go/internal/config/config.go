@@ -84,9 +84,10 @@ type Zone struct {
 	Look           Look                    `json:"look"`
 	Channels       []Channel               `json:"channels"`
 	Map            *Map                    `json:"map"`
-	Spots          map[string][][2]float64 `json:"spots"`          // moving heads: spot -> pan and tilt of each light, 0-1
-	Dead           [][][][2]float64        `json:"dead,omitempty"` // moving heads: light -> dead zone -> its corners as pan and tilt; none = the head isn't marked there
-	Source         string                  `json:"source"`         // "booking": XI Booking made it and keeps it
+	Spots          map[string][][2]float64 `json:"spots"`             // moving heads: spot -> pan and tilt of each light, 0-1
+	Dead           [][][][2]float64        `json:"dead,omitempty"`    // moving heads: light -> dead zone -> its corners as pan and tilt; none = the head isn't marked there
+	ByHand         bool                    `json:"by_hand,omitempty"` // dark until a person starts it (engine/byhand.go)
+	Source         string                  `json:"source"`            // "booking": XI Booking made it and keeps it
 }
 
 // Scene is looks for some zones. Beat is its own Beat sync, nil = leave it as it is.
@@ -299,6 +300,7 @@ func ParseZone(v any) (Zone, error) {
 		Channels:       parseChannels(f["channels"]),
 		Spots:          parseSpots(f["spots"]),
 		Dead:           parseDead(f["dead"]),
+		ByHand:         n.flag("by_hand", false),
 		Source:         oneOf(f["source"], "", "booking"),
 	}
 	z.Layout = strings.Map(func(r rune) rune {

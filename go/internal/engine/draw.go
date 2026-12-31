@@ -217,7 +217,9 @@ func (f *frame) zone(z *config.Zone) {
 			fill(grid.Pix, 255)
 		}
 	} else {
-		grid = f.output(z, st)
+		if grid = f.output(z, st); f.waits(z) {
+			clear(grid.Pix)
+		}
 		f.flash(z, grid)
 	}
 	if f.Blackout {
@@ -232,6 +234,13 @@ func (f *frame) zone(z *config.Zone) {
 		return
 	}
 	look := f.stepNow(&z.Look, st.started)
+	aims := func() [][2]float64 { return f.aims(z, st, look) }
+	if f.waits(z) {
+		look = &config.Look{Mode: "off", Switch: "keep", Aim: look.Aim}
+		if !aiming && len(st.pointed) == z.Lights() {
+			aims = func() [][2]float64 { return st.pointed } // dark, and the heads stay where they are
+		}
+	}
 	if look.Switch != "keep" {
 		st.relay = look.Switch == "on"
 	}
@@ -239,7 +248,7 @@ func (f *frame) zone(z *config.Zone) {
 	if look.Mode == "off" {
 		haze = 0
 	}
-	st.enc = encodeJobs(grid, z.Channels, z.Sections(), f.curve, !f.AsPython, f.aims(z, st, look), f.beams(z, look), haze, st.relay)
+	st.enc = encodeJobs(grid, z.Channels, z.Sections(), f.curve, !f.AsPython, aims(), f.beams(z, look), haze, st.relay)
 	if t := f.Test; f.testing(z) && atLeast0(t.Light, z.Lights()) && atLeast0(t.Channel, len(z.Channels)) {
 		clear(st.enc)                           // every channel of the group at 0 except the one being checked
 		if z.Channels[*t.Channel].Lamp == nil { // full would reset the light

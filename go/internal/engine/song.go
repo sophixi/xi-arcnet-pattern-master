@@ -70,7 +70,7 @@ func (e *Engine) stepSong(dt float64) {
 // withSong puts the song's show over what the scene shows, both with their dimmers done.
 func (f *frame) withSong(z *config.Zone, st *zoneState, scene *light, level float64) *light {
 	out := scene
-	if l := f.Song.lane(z); l != nil {
+	if l := f.Song.lane(z); l != nil && !z.ByHand {
 		out = f.songGrid(z, st, l)
 		dim(out, level)
 	}

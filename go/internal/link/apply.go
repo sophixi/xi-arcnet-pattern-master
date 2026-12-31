@@ -91,7 +91,11 @@ func (l *Link) apply(first bool) {
 	if first {
 		fade = 0
 	}
+	if restart && e.Autopilot != nil {
+		e.ByItself(keep)
+	}
 	e.Show(sc, restart, own, fade)
+	l.pressed(s, first)
 	cfg.MasterLevel = 1
 	if s.Master != nil {
 		cfg.MasterLevel = clamp(*s.Master, 0, 1)
@@ -115,6 +119,27 @@ func (l *Link) apply(first bool) {
 			l.server.post(token, map[string]any{"applied": map[string]any{"version": v, "at": at}, "sentAt": stamp(l.now())})
 			return func() {} // the next status report says the same
 		})
+	}
+}
+
+// pressed starts the lights that wait for a person, when XI Booking says someone just played or changed something on
+// them. It only says so for a minute, so a press from before this PC was on doesn't count. first = a restart or
+// Back to remote: not someone starting them.
+func (l *Link) pressed(s *State, first bool) {
+	if s.Groups == nil {
+		return
+	}
+	for _, g := range *s.Groups {
+		if g.Pressed == "" || l.press[g.ID] == g.Pressed {
+			continue
+		}
+		if l.press == nil {
+			l.press = map[string]string{}
+		}
+		l.press[g.ID] = g.Pressed
+		if !first {
+			l.eng.ByPerson(g.ID)
+		}
 	}
 }
 
@@ -264,7 +289,7 @@ func groupZone(g Group) config.Zone {
 	f := map[string]any{
 		"id": g.ID, "source": "booking", "name": "Lights", "area": g.Area, "ip": g.IP,
 		"net": g.Port >> 8 & 0x7F, "subnet": g.Port >> 4 & 0x0F, "universe": g.Port & 0x0F,
-		"start_channel": g.Start, "flip_x": g.Reverse, "channels": g.Channels, "spots": g.Spots, "dead": g.Dead,
+		"start_channel": g.Start, "flip_x": g.Reverse, "channels": g.Channels, "spots": g.Spots, "dead": g.Dead, "by_hand": g.ByHand,
 	}
 	if g.Name != "" {
 		f["name"] = cut(g.Name, 60)

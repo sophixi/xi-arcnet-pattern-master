@@ -90,6 +90,7 @@ func (l *Link) fireCues(t time.Time) {
 		l.fired[c.ID] = true
 		l.stopPilot()
 		if l.playScene(c.SceneID, nil) {
+			l.eng.ByItself(nil)
 			l.report(&report{cue: c.ID, change: l.change(Tap{Kind: "scene", SceneID: c.SceneID})})
 		}
 	}
@@ -282,6 +283,7 @@ func (l *Link) Tap(t Tap) bool {
 			fade = new(changeFade)
 		}
 		l.playScene(t.SceneID, fade)
+		e.ByPerson()
 	case "colour":
 		i := slices.IndexFunc(l.colours(), func(c QuickColour) bool { return c.Name == t.Name })
 		if i < 0 {
@@ -302,6 +304,7 @@ func (l *Link) Tap(t Tap) bool {
 			}
 			e.SetLook(z, look, changeFade, nil)
 			changed[z.ID] = look
+			e.ByPerson(z.ID)
 			if e.Autopilot != nil {
 				e.Autopilot.Keep[z.ID] = true
 			}

@@ -61,6 +61,7 @@ type Engine struct {
 	Sent             int  // universes sent last frame
 	AsPython         bool // tests: round as the Python app does, hold dimmers at full, always draw the main picture
 
+	lit, used   map[string]bool // ByHand zones a person has started, and ones used at all since the program started
 	main        mainPicture
 	zones       map[string]*zoneState
 	universes   map[place]*universe
@@ -295,6 +296,7 @@ func (e *Engine) Tick(dt float64) {
 		e.beatClock += e.patternDt
 		e.runAutopilot(dt)
 	}
+	e.wake()
 	e.stepSong(dt)
 	e.drawMain(step)
 	if e.curve == nil || e.curveGamma != cfg.Gamma {
@@ -413,7 +415,7 @@ func (e *Engine) send() {
 	var order []*universe
 	for i := range e.Cfg.Zones {
 		z := &e.Cfg.Zones[i]
-		if !z.Enabled || z.Problem() != "" || e.Away[z.IP] {
+		if !z.Enabled || z.Problem() != "" || e.Away[z.IP] || e.silent(z) {
 			continue
 		}
 		st := e.state(z.ID)
@@ -480,7 +482,7 @@ func (e *Engine) sendDark() {
 	var order []place
 	for i := range e.Cfg.Zones {
 		z := &e.Cfg.Zones[i]
-		if z.Problem() != "" || e.Away[z.IP] {
+		if z.Problem() != "" || e.Away[z.IP] || e.silent(z) {
 			continue
 		}
 		for _, port := range Universes(z) {
@@ -723,6 +725,8 @@ func (e *Engine) Forget(id string) {
 		st.drop("old")
 		delete(e.zones, id)
 	}
+	delete(e.lit, id)
+	delete(e.used, id)
 }
 
 // Scene finds a scene, nil when there is none.
@@ -869,6 +873,7 @@ func (e *Engine) runPlaylist(dt float64) {
 	if s.Seconds > 0 {
 		a.Seconds = max(0, over) // a list of times stays on time
 	}
+	e.ByItself(a.Keep)
 	e.ApplyScene(a.Scenes[a.Index], nil, a.Keep, a.Beat)
 }
 
@@ -904,6 +909,7 @@ func (e *Engine) runAutopilot(dt float64) {
 	a.Beats = had
 	if index != a.Index {
 		a.Index = index
+		e.ByItself(a.Keep)
 		e.ApplyScene(a.Scenes[index], nil, a.Keep, a.Beat)
 	}
 }

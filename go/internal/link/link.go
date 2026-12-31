@@ -124,6 +124,7 @@ type Link struct {
 	addresses   []string
 	nextAddress float64
 	testID      string
+	press       map[string]string // zone id -> the last time a person started it
 	lampID      map[string]string // zone id -> the last lamp command done
 	tapID       string            // the tapped tempo followed now
 	scanAsked   string
