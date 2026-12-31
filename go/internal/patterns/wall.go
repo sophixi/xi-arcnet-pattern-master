@@ -44,7 +44,7 @@ func callAndAnswer(t, scale float64, w *Wall, i int) float64 {
 // pour runs light down a top bar and drops it into the one below, each column at its own moment.
 func pour(t, scale float64, w *Wall, i int) float64 {
 	tail := 0.15 * scale
-	at := mod(t*0.32+hash01(w.K[i], 1), 1)*(1.15+3*tail) - 0.08 - w.Y[i]
+	at := mod(t*0.32+Hash01(w.K[i], 1), 1)*(1.15+3*tail) - 0.08 - w.Y[i]
 	if at >= 0 {
 		return math.Exp(-at / tail)
 	}
@@ -90,7 +90,7 @@ func wings(t, scale float64, w *Wall, i int) float64 {
 
 // candles glows every bar from the bottom, slowly rising and sinking. Never dark: a steady look for bands.
 func candles(t, scale float64, w *Wall, i int) float64 {
-	h := tau * hash01(w.K[i]*2+w.Low[i], 5)
+	h := tau * Hash01(w.K[i]*2+w.Low[i], 5)
 	level := (0.5 + 0.16*math.Sin(t*0.6+h) + 0.08*math.Sin(t*1.7+2.3*h)) * scale
 	return 0.08 + 0.92*(1-smoothstep(level-0.35, level+0.1, 1-w.P[i]))
 }
@@ -104,7 +104,7 @@ func pillars(t, scale float64, w *Wall, i int) float64 {
 func stabs(t, scale float64, w *Wall, i int) float64 {
 	at := t * 2.2
 	k := math.Floor(at)
-	if hash01(w.K[i]*2+w.Low[i], k+40) >= 0.4 {
+	if Hash01(w.K[i]*2+w.Low[i], k+40) >= 0.4 {
 		return 0
 	}
 	return math.Exp(-(at - k) / (0.25 * scale))

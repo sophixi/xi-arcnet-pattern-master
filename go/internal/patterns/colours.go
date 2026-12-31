@@ -99,7 +99,7 @@ func (p *Paint) inTurn(k float64, unit, cell int) RGB {
 	case "bars":
 		at = mod(float64(unit)-k, m)
 	case "mixed":
-		at = min(m-1, math.Floor(hash01(float64(cell), mod(k, 1009))*m))
+		at = min(m-1, math.Floor(Hash01(float64(cell), mod(k, 1009))*m))
 	}
 	return p.pal[p.seq[int(at)]]
 }

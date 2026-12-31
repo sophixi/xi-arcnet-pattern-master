@@ -16,6 +16,7 @@ const maxSlots = 64
 var (
 	beamRanges = []string{"strobe", "zoom", "focus", "iris", "spin"} // 0-1
 	beamSlots  = []string{"gobo", "prism", "prism2", "frost"}        // which one, from 0
+	beamMore   = []string{"spinBack", "shake", "scroll"}             // spin the other way; shake the gobo; run through all of them
 )
 
 // Beam is what a channel does beyond holding its value. A range runs From..To; a wheel or a gobo has Slots.
@@ -26,6 +27,9 @@ type Beam struct {
 	To     int      `json:"to"`
 	Slots  []int    `json:"slots,omitempty"`
 	Colors []string `json:"colors,omitempty"`
+	Back   []int    `json:"back,omitempty"`   // spin: from and to, the other way round
+	Shake  [][]int  `json:"shake,omitempty"`  // gobo: from and to for each slot, empty where it can't
+	Scroll []int    `json:"scroll,omitempty"` // gobo: from and to for running through them
 }
 
 func parseBeam(v any) *Beam {
@@ -41,6 +45,9 @@ func parseBeam(v any) *Beam {
 		b.To, ok2 = value(f["to"])
 		if !ok1 || !ok2 {
 			return nil
+		}
+		if b.Kind == "spin" {
+			b.Back = span(f["back"])
 		}
 		return b
 	}
@@ -66,7 +73,28 @@ func parseBeam(v any) *Beam {
 	if len(b.Slots) == 0 {
 		return nil
 	}
+	if b.Kind == "gobo" {
+		b.Scroll = span(f["scroll"])
+		list := asList(f["shake"])
+		for _, s := range list[:min(len(list), len(b.Slots))] {
+			b.Shake = append(b.Shake, span(s))
+		}
+	}
 	return b
+}
+
+// span is a range of values, nil when it isn't one.
+func span(v any) []int {
+	list := asList(v)
+	if len(list) != 2 {
+		return nil
+	}
+	from, ok1 := number(list[0])
+	to, ok2 := number(list[1])
+	if !ok1 || !ok2 {
+		return nil
+	}
+	return []int{whole(from, 0, 255), whole(to, 0, 255)}
 }
 
 // readBeam is a look's beam settings. Anything missing rests at the channel's own value.
@@ -80,6 +108,11 @@ func readBeam(v any) map[string]float64 {
 	for _, k := range beamSlots {
 		if n, ok := number(f[k]); ok {
 			out[k] = float64(whole(n, 0, maxSlots-1))
+		}
+	}
+	for _, k := range beamMore {
+		if n, ok := number(f[k]); ok {
+			out[k] = clamp(n, 0, 1)
 		}
 	}
 	// off is the same as not set, except for the ones with a place of their own

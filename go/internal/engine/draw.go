@@ -237,8 +237,8 @@ func (f *frame) zone(z *config.Zone) {
 	aims := func() [][2]float64 { return f.aims(z, st, look) }
 	if f.waits(z) {
 		look = &config.Look{Mode: "off", Switch: "keep", Aim: look.Aim}
-		if !aiming && len(st.pointed) == z.Lights() {
-			aims = func() [][2]float64 { return st.pointed } // dark, and the heads stay where they are
+		if !aiming && len(st.facing) == z.Lights() {
+			aims = func() [][2]float64 { return st.facing } // dark, and the heads stay where they are
 		}
 	}
 	if look.Switch != "keep" {
@@ -332,14 +332,16 @@ func (f *frame) flash(z *config.Zone, g *light) {
 }
 
 // aims is the pan and tilt of each light: the aim pad, else the look's spot or sweep, else Parked.
+// A motion moves them around that.
 func (f *frame) aims(z *config.Zone, st *zoneState, look *config.Look) [][2]float64 {
 	n := z.Lights()
 	aim := f.Aim
 	if aim != nil && (aim.Zone != z.ID || f.Clock() >= aim.Until) {
 		aim = nil
 	}
-	if len(z.Spots) == 0 && aim == nil && look.Pos == nil {
-		st.pointed = nil
+	moving := st.swings != nil || look.Moves()
+	if len(z.Spots) == 0 && aim == nil && look.Pos == nil && !moving {
+		st.pointed, st.facing = nil, nil
 		return nil
 	}
 	spot := func(name string, i int) [2]float64 {
@@ -397,6 +399,10 @@ func (f *frame) aims(z *config.Zone, st *zoneState, look *config.Look) [][2]floa
 		}
 	}
 	st.pointed = append(st.pointed[:0], out...)
+	if moving {
+		f.swings(z, st, look, out)
+	}
+	st.facing = append(st.facing[:0], out...)
 	return out
 }
 
