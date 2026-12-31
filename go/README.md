@@ -19,6 +19,12 @@ The lighting PC's app, rewritten to run many more zones and to need nothing done
 - The service is the **keeper** (`internal/keeper`): it runs `xi-lighting run` as a program of its own and starts it again when it stops or is silent for 15 s. A new version is on trial for 10 minutes; if it stops twice in that time the one before comes back and the bad one is never installed again. Updates never replace the keeper: to change that, run the installer again.
 - **Updates:** `go-release.yml` publishes every push to main that touches `go/`. The PC looks at `update_hour` and when asked from XI Booking, checks the file against GitHub's checksum, has it test itself, and waits while `Link.Busy` gives a reason: a show (`showUntil` in the sync), music heard, a cue within 15 minutes, a test. The lights hold their look meanwhile.
 
+### What the log says
+
+`lighting.log` has a line when something becomes different, never the same line over and over (package `changes`): XI Booking out of reach and back, instant updates lost, a light box that stops or starts answering, a console taking the stage, boxes nothing gets through to, the PC's clock being wrong, too few frames a second, pictures and song shows that can't be fetched, scheduled scenes that start or are skipped, updates, and changes XI Booking wouldn't take. No keys, codes or names of people.
+
+The worst one also goes to XI Booking as `problem` in the status report, which keeps a history of it: the old app being open, settings that can't be saved, a box nothing gets through to for 3 seconds, a picture or pattern that fails (for a minute after the last time), and for 5 minutes a program that stopped by itself (the keeper passes on why).
+
 ## Consoles
 
 Two senders on one box make the lights flicker, so while a console is on the lighting network nothing is sent to the stage's boxes (`internal/boxes/console.go`, `internal/link/console.go`; Sophi, Dec 28). A box is the stage's when a zone on it is in an area named like XI Booking's `stagePart`. The array and the rest carry on.
@@ -84,6 +90,7 @@ For XI Booking's Remote and Room spots (Dec 30). The PC says `remote` in `knows`
 | Folder | What |
 |---|---|
 | `cmd/xi-lighting` | The program and its commands (see `main.go`). `keep -quiet -root <folder>` runs it here: it works everything out and sends nothing. |
+| `internal/changes` | Log lines only when something becomes different. |
 | `internal/app` | One loop with everything in it, this PC's own page, updates. |
 | `internal/link` | XI Booking: `apply.go` makes the lights match its state, `cues.go` cues and taps, `status.go` the report. |
 | `internal/boxes` | Box health, Find boxes, consoles. |

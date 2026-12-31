@@ -7,12 +7,16 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/beat"
 	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/boxes"
+	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/changes"
 	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/config"
 	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/engine"
 	"github.com/sophixi/xi-arcnet-pattern-master/go/internal/keeper"
@@ -23,6 +27,9 @@ import (
 const (
 	saveAfter    = 600 * time.Millisecond // several changes together are one save
 	addressEvery = 10 * time.Second
+	cutAfter     = 3               // seconds before a box nothing gets through to is a problem
+	stoppedFor   = 5 * time.Minute // how long a restart nobody asked for is reported
+	slow         = 0.7             // of the frames a second it should make
 	oldAppEvery  = 2 * time.Second
 	askFor       = 2 * time.Second // how long a page waits for the loop
 	maxStep      = 0.25            // seconds the patterns move in one go, at most
@@ -58,6 +65,7 @@ type App struct {
 	eng     *engine.Engine
 	link    *link.Link
 	net     *engine.ArtNet // nil = nothing is sent
+	boxes   *boxes.Watcher
 	do      chan func()
 	written chan error // what a save said
 	updates *updates
@@ -67,13 +75,17 @@ type App struct {
 	saving  bool
 	saveErr string
 	oldApp  bool   // the Python app is open: it has the lights
-	problem string // the last one logged
+	problem string // the one now
+	said    changes.Log
+	cut     map[string]int // light box -> for how many seconds nothing could be sent to it
+	started time.Time
+	stopped string // why the program before this one stopped by itself
 	restart bool
 }
 
 // New reads the settings and sets everything up. Nothing is sent before Run.
 func New(o Options) *App {
-	a := &App{Options: o, do: make(chan func(), 64), written: make(chan error, 1)}
+	a := &App{Options: o, do: make(chan func(), 64), written: make(chan error, 1), cut: map[string]int{}, started: time.Now(), stopped: os.Getenv(keeper.Stopped)}
 	cfg, note := config.Open(a.settings())
 	if note != "" {
 		log.Print(note)
@@ -129,6 +141,7 @@ func (a *App) Run(stop <-chan struct{}) error {
 	defer close(quit)
 	defer a.eng.Close()
 	watcher := boxes.New()
+	a.boxes = watcher
 	helpers.Go(func() { watcher.Run(quit) })
 	booth := beat.NewBooth(beat.NewDecks(a.eng.Tracker.Clock))
 	players := djs{booth, booth.Decks}
@@ -219,12 +232,53 @@ func (a *App) everySecond(now time.Time) {
 	if !a.oldApp {
 		a.updates.tick(now)
 	}
-	if p := a.trouble(); p != a.problem {
-		if a.problem = p; p != "" {
-			log.Print(p)
+	a.sent()
+	a.problem = a.trouble()
+	a.link.Problem = a.problem
+	a.watch()
+}
+
+// sent counts for how long nothing has got through to a box.
+func (a *App) sent() {
+	if a.net == nil {
+		return
+	}
+	for ip := range a.cut {
+		if a.net.Errors[ip] == "" {
+			delete(a.cut, ip)
 		}
 	}
-	a.link.Problem = a.problem
+	for ip := range a.net.Errors {
+		a.cut[ip]++
+	}
+	clear(a.net.Errors) // the next frames say it again, unless it's over or the box isn't used any more
+}
+
+// unreachable is every box nothing gets through to.
+func (a *App) unreachable() string {
+	var ips []string
+	for ip, seconds := range a.cut {
+		if seconds >= cutAfter {
+			ips = append(ips, ip)
+		}
+	}
+	slices.Sort(ips)
+	return strings.Join(ips, ", ")
+}
+
+// watch puts what became different in the log.
+func (a *App) watch() {
+	a.said.Say("trouble", a.problem)
+	a.said.Say("listening to the light boxes", a.boxes.Problem())
+	a.said.Say("listening for the beat", a.eng.Tracker.Problem())
+	speed := ""
+	if !a.oldApp && time.Since(a.started) > time.Minute && a.link.FPS < slow*float64(a.eng.Cfg.FPS) {
+		speed = "too few frames a second: the PC is busy"
+	}
+	a.said.Say("speed", speed)
+	if !a.oldApp { // the connection rests while the old app has the lights
+		a.link.Watch()
+	}
 }
 
 // save writes what changed, a moment later and beside the loop.
@@ -270,11 +324,19 @@ func (a *App) trouble() string {
 	if a.saveErr != "" {
 		return a.saveErr
 	}
+	if ips := a.unreachable(); ips != "" {
+		return fmt.Sprintf("Nothing gets through to the light box at %s. Check the network cable between this PC and the lights.", ips)
+	}
 	if p := a.eng.Problem(); p != "" {
 		return p
 	}
 	if a.page != nil {
-		return a.page.Problem()
+		if p := a.page.Problem(); p != "" {
+			return p
+		}
+	}
+	if a.stopped != "" && time.Since(a.started) < stoppedFor {
+		return fmt.Sprintf("The lighting program stopped by itself (%s) and started again.", a.stopped)
 	}
 	return ""
 }

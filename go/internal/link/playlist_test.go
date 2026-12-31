@@ -2,6 +2,7 @@ package link
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -126,6 +127,40 @@ func TestPlaylistCue(t *testing.T) {
 	run(80) // nothing on that one can be played: its one scene is
 	if r.status().Playlist != nil || r.eng.Cfg.CurrentScene != "a" {
 		t.Fatal("still on", r.eng.Cfg.CurrentScene)
+	}
+}
+
+// A cue whose scene was deleted leaves the running playlist alone, and says so.
+func TestCueWithoutItsScene(t *testing.T) {
+	r := &rig{dir: t.TempDir(), t: 1e9}
+	r.begin(t, map[string]any{"config_version": 2, "booking_token": "tok",
+		"zones": []any{map[string]any{"id": "z", "rows": 1, "cols": 4, "layout": "RGB", "ip": "2.0.0.101"}}})
+	r.Status = Paired
+	m := map[string]any{"changed": true, "version": "1", "sceneId": "a",
+		"scenes":   []any{map[string]any{"id": "a", "name": "a", "looks": map[string]any{"z": map[string]any{"mode": "solid", "color": "#ff0000"}}}},
+		"playlist": map[string]any{"id": "list", "run": "r1", "from": "1", "repeat": true, "items": []any{map[string]any{"id": "1", "scene": "a", "seconds": 500}}},
+		"cues":     []any{map[string]any{"id": "c", "at": stamp(r.wall().Add(5 * time.Second)), "sceneId": "deleted", "label": "Doors"}}}
+	s := new(State)
+	if err := s.UnmarshalJSON(asBytes(t, m)); err != nil {
+		t.Fatal(err)
+	}
+	r.synced(s, nil)
+	run := func(seconds int) {
+		for range seconds {
+			r.step(1)
+			r.eng.Tick(1)
+			r.Tick()
+		}
+	}
+	run(8)
+	if p := r.status().Playlist; p == nil || p.Run != "r1" || len(r.reports) != 0 {
+		t.Fatalf("the playlist stopped: %+v, %d reports", p, len(r.reports))
+	}
+	if p := r.eng.Problem(); !strings.Contains(p, `"Doors"`) {
+		t.Fatalf("problem %q", p)
+	}
+	if run(70); r.eng.Problem() != "" {
+		t.Fatal("still a problem a minute later: ", r.eng.Problem())
 	}
 }
 

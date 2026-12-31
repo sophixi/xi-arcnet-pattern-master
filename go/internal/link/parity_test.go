@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -194,7 +195,7 @@ func TestParity(t *testing.T) {
 					r.step(0.1)
 					clear(r.out)
 					r.eng.Tick(0.1)
-					if p := r.eng.Problem(); p != "" {
+					if p := r.eng.Problem(); p != "" && !strings.HasPrefix(p, "The scheduled scene") {
 						t.Fatalf("step %d: %s", n, p)
 					}
 					r.fireCues(r.cueNow())

@@ -27,6 +27,7 @@ type Push struct {
 	info  *PushInfo
 	stop  context.CancelFunc
 	since time.Time // zero = not connected
+	why   string    // the last connection ended
 }
 
 // PushInfo is where to listen.
@@ -71,7 +72,7 @@ func (p *Push) Configure(info *PushInfo) {
 		p.stop()
 		p.stop = nil
 	}
-	p.info, p.since = info, time.Time{}
+	p.info, p.since, p.why = info, time.Time{}, ""
 	if info != nil {
 		ctx, stop := context.WithCancel(context.Background())
 		p.stop = stop
@@ -86,21 +87,35 @@ func (p *Push) Since() time.Time {
 	return p.since
 }
 
+// Problem says why changes don't arrive at once, "" when they do, or nobody asked for it.
+func (p *Push) Problem() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.info == nil || !p.since.IsZero() {
+		return ""
+	}
+	return p.why
+}
+
 // Connected says whether changes arrive at once.
 func (p *Push) Connected() bool { return !p.Since().IsZero() }
 
-func (p *Push) set(ctx context.Context, since time.Time) {
+func (p *Push) set(ctx context.Context, since time.Time, why string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if ctx.Err() == nil { // not one that was stopped meanwhile
-		p.since = since
+		p.since, p.why = since, why
 	}
 }
 
 func (p *Push) run(ctx context.Context, info PushInfo) {
 	for tries := 0; ctx.Err() == nil; {
-		connected, _ := p.session(ctx, info)
-		p.set(ctx, time.Time{})
+		connected, err := p.session(ctx, info)
+		why := "it ended"
+		if err != nil {
+			why = err.Error()
+		}
+		p.set(ctx, time.Time{}, why)
 		if connected {
 			tries = 0
 		}
@@ -199,7 +214,7 @@ func (p *Push) session(ctx context.Context, info PushInfo) (connected bool, err 
 			}
 		case "pusher_internal:subscription_succeeded":
 			connected = true
-			p.set(ctx, time.Now())
+			p.set(ctx, time.Now(), "")
 		case "pusher:ping":
 			if err := send("pusher:pong", struct{}{}); err != nil {
 				return connected, err

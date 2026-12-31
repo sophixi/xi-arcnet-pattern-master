@@ -200,7 +200,7 @@ func (f *frame) zone(z *config.Zone) {
 	st := f.zones[z.ID]
 	defer func() { // whatever goes wrong in one zone, the others keep playing
 		if err := recover(); err != nil {
-			f.report("%s: %v", z.Name, err)
+			f.Report("%s: %v", z.Name, err)
 			st.grid, st.enc = newLight(z.Cols, z.Rows), nil
 		}
 	}()
@@ -700,7 +700,7 @@ func (f *frame) media(z *config.Zone, st *zoneState, look *config.Look, slot str
 		return &source{media: m}, err
 	})
 	if err != nil {
-		f.report("%s: %v", z.Name, err)
+		f.Report("%s: %v", z.Name, err)
 		f.badMedia.Store(path, time.Now().Add(mediaRetry)) // not on every frame: opening is slow
 		return g
 	}
