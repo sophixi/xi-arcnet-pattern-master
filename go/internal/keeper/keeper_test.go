@@ -152,23 +152,21 @@ func TestMissingVersion(t *testing.T) {
 
 // A log that couldn't be opened again goes on as soon as it can.
 func TestLogComesBack(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "sub", "lighting.log")
-	os.Mkdir(filepath.Dir(path), 0o755)
-	l, err := OpenLog(path)
+	l, err := OpenLog(filepath.Join(t.TempDir(), "lighting.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
-	l.size = maxLog
-	os.Rename(filepath.Dir(path), filepath.Dir(path)+".away")
+	defer func() { l.Close() }()
+	folder := filepath.Join(t.TempDir(), "not there yet")
+	l.path, l.size = filepath.Join(folder, "lighting.log"), maxLog
 	if _, err := l.Write([]byte("lost")); err == nil {
 		t.Fatal("written nowhere")
 	}
-	os.Mkdir(filepath.Dir(path), 0o755)
+	os.Mkdir(folder, 0o755)
 	if _, err := l.Write([]byte("back")); err != nil {
 		t.Fatal(err)
 	}
-	if b, _ := os.ReadFile(path); string(b) != "back" {
+	if b, _ := os.ReadFile(l.path); string(b) != "back" {
 		t.Fatalf("%q", b)
 	}
 }
