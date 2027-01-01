@@ -38,7 +38,7 @@ A phone app that looks for Art-Net boxes counts as a console too: it can't be to
 
 ## Song light shows
 
-XI Booking keeps the shows (its `src/lib/lighting-songs.ts` has the format). This PC keeps a copy of all of them in `songs`, so they play without internet. A show takes over the areas it has a lane for; the scene carries on underneath and comes back after it. Zones in `songs.stayOut` take no part. What shows at a beat is worked out from the beat alone (`internal/song`, `internal/engine/song.go`).
+XI Library writes the shows and sends them to XI Booking, which keeps them (its `src/lib/lighting-songs.ts` has the format). They're on or off with the **Light shows** switch on XI Booking's Lighting → Play (`songs.on`). This PC keeps a copy of all of them in `songs`, so they play without internet. A show takes over the areas it has a lane for; the scene carries on underneath and comes back after it. Zones in `songs.stayOut` take no part. What shows at a beat is worked out from the beat alone (`internal/song`, `internal/engine/song.go`).
 
 - **By hand:** `songs.play` in the sync {id, songId, beat, sinceMs, bpm}: that beat was that long ago, at that tempo (0 = the song's own). A new `id` for every start and every correction. Wins over the players.
 - **By the players** (`songs.on`): the track's id on its stick, looked up in XI Booking's list of sticks. The song that leads is the one on air, then the tempo master, then the one followed so far. It isn't used when its tempo is more than 3% from the show's.
