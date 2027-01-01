@@ -32,11 +32,12 @@ Extra zones: 7 areas of RGB pars and similar are being wired (Dec 2026; one Art-
 
 ## The Go version (`go/`, started Dec 27)
 
-Sophi asked for the PC app in Go: a background service that starts with the PC, runs many zones, and needs nothing done at the PC. It's built beside the Python app, which stays the one on the venue PC (and the fallback) until Sophi says to switch. Status, stages and how to check it: `go/README.md`.
+Sophi asked for the PC app in Go: a background service that starts with the PC, runs many zones, and needs nothing done at the PC. **It has run the venue's lights since Dec 28**; the Python app is the fallback. Status, stages and how to check it: `go/README.md`.
 
-- **A Python change to patterns, looks, colours or output goes into Go too**, then record the Python app again and run the comparison (go/README.md). Until the switch, Python is right when they differ.
+- **A Python change to patterns, looks, colours or output goes into Go too**, then record the Python app again and run the comparison (go/README.md). For what the Python app can do, Python is right when they differ. Newer things (song light shows, Ableton, motion, dead zones) are Go only.
 - `build-exe.yml` ignores `go/**`, `.md` files and the workflows: a push with only those doesn't publish an exe. To publish after changing only a workflow, start it by hand (Actions → Build Windows EXE).
 - **Ableton** (Dec 28): the Go version also follows a performer's Ableton Live over Ableton Link (go/README.md, Ableton). The Python app doesn't.
+- **Song light shows** (Dec 28, Go only): XI Library writes a show per song and sends it, with each USB stick's track list, to XI Booking (on screen: XI Venue Management). This PC copies them all to `C:\ProgramData\XI Lighting\songs` and plays them by what the CDJs report. On or off is the **Light shows** switch on XI Booking's Lighting → Play (`songs.on` in the sync). Code: `internal/song`, `internal/link/songs.go`, `internal/engine/song.go`, `internal/beat/booth.go`. It never joins the players' network while an XDJ-RX or RX2 is on it. Not tried on real CDJs yet. The older plan (Dec 19 "lighting maps" in an R2 bucket) was dropped: nothing here reads a bucket.
 - `go-release.yml` publishes the Go version to its own release, `xi-lighting`, on every push to main that touches `go/`. PCs with the Go version install it by themselves; the Python app never sees it.
 
 ## Frame pipeline (`Engine.tick(dt)`)
